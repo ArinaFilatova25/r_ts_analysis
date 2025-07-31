@@ -1,0 +1,3926 @@
+---
+output:
+  html_document:
+    toc: true            # Включить содержание
+    toc_float: true      # Плавающее содержание 
+    toc_depth: 3         # Глубина заголовков (1-6)
+error: FALSE
+warning: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE) 
+
+library(DT)
+library(jpeg)
+library(formattable)
+library(kableExtra)
+library(readr)
+library(pracma)
+library(ggplot2)
+library(ggpubr)
+library(hrbrthemes)
+library(tidyverse)
+library(readxl)
+library(stats)
+library(TSA)
+library(scales)
+library(signal)
+library(gsignal)
+library(Rssa)
+library(purrr)
+library(dplyr)
+library(scales)
+library(zoo)
+library(caTools)
+library(forecast)
+library(tseries)
+library(mFilter)
+library(gridExtra)
+library(reshape2)
+
+print_df <- function(df) {
+  datatable(df, 
+            options = list(scrollX = TRUE,  # Горизонтальная прокрутка
+                           pageLength = 10, 
+                           autoWidth = TRUE),
+            class = 'display nowrap',       # Отключение переноса текста для удобной прокрутки
+            rownames = FALSE)               # Отключение номеров строк 
+}
+
+dist_clust_old <- function(roots, delta) {
+  pdf(file = "tex/fig/signal_roots.pdf", width = 6.5, height = 4)
+  plot(roots, asp = 1)
+  dev.off()
+  roots_data <- cbind(Re(roots), abs(Im(roots)))
+  res_indices <- numeric(0)
+  res_k <- numeric(0)
+
+  max_k <- nrow(unique(roots_data))
+
+  if (max_k == 1){
+    return(list(F1 = 1:nrow(roots_data)))
+  }
+
+  k <- 2
+
+  while(k <= min(max_k, nrow(roots_data) - 1)) {
+    res <- kmeans(roots_data, centers = k, nstart = 10)
+
+    if (res$tot.withinss / res$totss < delta) {
+      res_k <- k
+      res_indices <- res$cluster
+      break
+    }
+
+    k <- k + 1
+  }
+
+  if (length(res_indices) == 0) {
+    res_k <- nrow(roots_data)
+    res_indices <- 1:res_k
+  }
+
+  groups <- list()
+  for (i in 1:res_k) {
+    clust_indices <- which(res_indices == i)
+    groups[[paste0("F", i)]] <- clust_indices
+  }
+  return(groups)
+}
+
+dist_clust_table <- function(roots_table, 
+                             delta) {
+  set.seed(10)
+  roots_data <- roots_table
+  res_indices <- numeric(0)
+  res_k <- numeric(0)
+
+  if (is.null(ncol(roots_table)))
+    roots_data <- matrix(roots_data, nrow = 1)
+  max_k <- nrow(unique(roots_data))
+  
+  if (max_k == 0){
+    return(numeric(0))
+  }
+
+  if (max_k == 1){
+    return(rep(1, nrow(roots_table)))
+  }
+
+  k <- 2
+
+  while(k <= min(max_k, nrow(roots_data) - 1)) {
+    res <- kmeans(roots_data, centers = k, nstart = 10)
+
+    if (res$tot.withinss / res$totss < delta) {
+      res_k <- k
+      res_indices <- res$cluster
+      break
+    }
+
+    k <- k + 1
+  }
+
+  if (length(res_indices) == 0) {
+    res_k <- nrow(roots_data)
+    if (res_k == 1)
+      res_indices <- 1
+    else
+      res_indices <- 1:res_k
+  }
+
+  return(res_indices)
+}
+
+dist_clust <- function(roots, 
+                       delta) {
+  roots_data <- cbind(Re(roots), abs(Im(roots)))
+
+  split_mask <- (roots_data[,1] < 0) & (roots_data[,2] < 0.1) & roots_data[,2] > -0.1
+  part1 <- roots_data[split_mask,]
+  if (!is.matrix(part1))
+    part1 <- matrix(part1, nrow=1, ncol=2)
+  part2 <- roots_data[split_mask == FALSE,]
+  if (!is.matrix(part2))
+    part2 <- matrix(part2, nrow=1, ncol=2)
+  
+  if (length(part1) > 0)
+    indices1 <- dist_clust_table(part1, 
+                                 delta = delta)
+  else
+    indices1 <- numeric(0)
+  
+  indices2 <- dist_clust_table(part2, 
+                               delta = delta)
+ 
+  if (length(indices1) > 0)
+    max_index1 <- max(indices1)
+  else
+    max_index1 <- 0
+  indices2 <- indices2 + max_index1
+
+  res_indices <- numeric(length(roots))
+  
+  res_indices[split_mask] <- indices1
+  res_indices[split_mask == FALSE] <- indices2
+
+  groups <- list()
+  res_k <- max(res_indices)
+  for (i in 1:res_k) {
+    clust_indices <- which(res_indices == i)
+    groups[[paste0("F", i)]] <- clust_indices
+  }
+  return(groups)
+}
+
+freq_clust <- function(roots, auto_trend_freq = 1 / 24) {
+  freqs <- abs(Im(log(roots))) / 2 / pi
+  trend_group <- which(freqs < auto_trend_freq)
+  periodic_group <- which(freqs >= auto_trend_freq)
+  if (length(trend_group) == 0)
+    return (list(F1 = periodic_group))
+  if (length(periodic_group) == 0)
+    return (list(F1 = trend_group))
+  return(list(F1 = trend_group, F2 = periodic_group))
+}
+
+clust_basis_general <- function(U, roots, 
+                                type = c("hierarchial", "distance", "frequency"), 
+                                k = 2, 
+                                auto_trend_freq = 1 / 24, 
+                                delta = 1e-3, 
+                                h = NULL, 
+                                order = FALSE) {
+  ord <- order(abs(Arg(roots)))
+  roots <- roots[ord]
+  
+  U <- U[, ord, drop = FALSE]
+  
+  stopifnot(length(k) == 1)
+  
+  # Check for argument k, k <= the number of roots with nonegative imagine part
+  maxk <- sum(Im(roots) >= -.Machine$double.eps) # Maybe just Im >= 0?
+  
+  if ((length(roots) == 1) | (k > maxk))
+    k <- 1
+  
+  groups <- numeric(0)
+  if (type == "hierarchial") {
+    d <- stats::dist(cbind(Re(roots), abs(Im(roots))), method = "euclidian") # TODO Use the proper distance from KDU
+    
+    hc <- hclust(d, method = "complete")
+    
+    idx <- cutree(hc, k = k, h = h)
+    
+    groups <- tapply(seq_along(idx), idx, identity)
+    names(groups) <- paste("F", names(groups), sep = "") 
+  } else if (type == "distance") {
+    groups <- dist_clust(roots, 
+                         delta = delta)
+  } else {
+    groups <- freq_clust(roots, auto_trend_freq)
+  }
+  
+  for (group in groups) {
+    group_vecs <- U[, group, drop = FALSE]
+    U[, group] <- svd(cbind(Re(group_vecs),
+                            Im(group_vecs)),
+                      nu = length(group), nv = 0)$u
+  }
+  
+  U <- Re(U)
+  
+  if (order) {
+    U <- U[, unlist(groups), drop = FALSE]
+    l <- sapply(groups, length)
+    cl <- cumsum(c(0, l))
+    groups <- lapply(seq_along(l), function(i) (cl[i] + 1) : cl[i+1])
+  }
+
+  list(basis = U, groups = groups)
+}
+
+eossa_new <- function(x,
+                      nested.groups, 
+                      clust_type = c("hierarchial", "distance", "frequency"),
+                      k = 2,
+                      delta = 1e-3,
+                      auto_trend_freq = 1 / 24,
+                      subspace = c("column", "row"),
+                      dimensions = NULL,
+                      solve.method = c("ls", "tls"),
+                      beta = 8,
+                      ...) {
+  if (missing(nested.groups))
+    nested.groups <- as.list(1:min(nsigma(x), nu(x)))
+  
+  subspace <- match.arg(subspace)
+  solve.method <- match.arg(solve.method)
+  
+  # Continue decomposition, if necessary
+  Rssa:::.maybe.continue(x, groups = nested.groups, ...)
+  
+  idx <- sort(unique(unlist(nested.groups)))
+  triples <- Rssa:::.get.orth.triples(x, idx, do.orthogonalize = FALSE)
+  osigma <- triples$sigma; U <- triples$U; V <- triples$V
+  
+  if (identical(subspace, "column")) {
+    vectors <- U
+    V <- V * rep(osigma, each = nrow(V))
+    wmask <- Rssa:::.wmask(x)
+  } else if (identical(subspace, "row")) {
+    vectors <- V
+    U <- U * rep(sqrt(osigma), each = nrow(U))
+    wmask <- Rssa:::.fmask(x)
+  }
+  sigma <- rep(1, length(idx))
+  
+  if (is.null(dimensions)) {
+    dimensions <- seq_len(Rssa:::.dim(x))
+  }
+  
+  d <- dim(wmask)
+  
+  if (max(dimensions) > length(d)) {
+    stop(sprintf("some of input dimension indices exceed the actual number of object dimensions (%d)",
+                 length(d)))
+  }
+  
+  Zs <- lapply(dimensions,
+               function(ndim) {
+                 Rssa:::.shift.matrix(vectors,
+                                      wmask = wmask,
+                                      ndim = ndim,
+                                      circular = x$circular[ndim],
+                                      solve.method = solve.method)
+               })
+  
+  Z <- Rssa:::.matrix.linear.combination(Zs, beta)
+  Ze <- eigen(Z, symmetric = FALSE)
+  
+  # sm <- 0.5 * (Usm + t(Vsm)) # TODO implement two-sided ESPRIT????
+  mb <- clust_basis_general(Ze$vectors, Ze$values,
+                            type = clust_type,
+                            k = k, 
+                            delta = delta,
+                            auto_trend_freq = auto_trend_freq)
+  C <- mb$basis
+  nested.groups <- mb$groups
+  
+  U <- U %*% C
+  # V <- V %*% solve(t(C))  # TODO Use qr.solve here
+  V <- t(qr.solve(C, t(V)))
+  
+  x <- clone(x, copy.cache = FALSE) # TODO Maybe we should to preserve the relevant part of the cache?
+  Rssa:::.save.oblique.decomposition(x, sigma, U, V, idx)
+  
+  # Return to real group numbers
+  nested.groups <- lapply(nested.groups, function(group) idx[group])
+  
+  # Grab old iossa.groups.all value
+  iossa.groups.all <- Rssa:::.get(x, "iossa.groups.all", allow.null = TRUE)
+  if (is.null(iossa.groups.all)) {
+    iossa.groups.all <- list()
+  }
+  
+  valid.groups <- as.logical(sapply(iossa.groups.all,
+                                    function(group) length(intersect(group, idx)) == 0))
+  Rssa:::.set(x, "iossa.groups",  nested.groups)
+  Rssa:::.set(x, "iossa.groups.all", c(nested.groups, iossa.groups.all[valid.groups]))
+  
+  # Save nested components
+  Rssa:::.set(x, "ossa.set", idx)
+  
+  if (!is.null(Rssa:::.decomposition(x, "nPR"))) {
+    if (any(idx <= Rssa:::.decomposition(x, "nPR"))) {
+      Rssa:::.set.decomposition(x, nPR = 0, nPL = 0)
+    } else if (any(idx <= sum(unlist(Rssa:::.decomposition(x, c("nPR", "nPL")))))){
+      Rssa:::.set.decomposition(x, nPL = 0)
+    }
+  }
+  
+  if (!inherits(x, "ossa")) {
+    class(x) <- c("ossa", class(x))
+  }
+  
+  # Save call info
+  x$call <- match.call()
+  
+  invisible(x)
+}
+```
+
+
+# Анализ временных рядов
+
+## Периодограммы
+
+Пусть $\mathsf{X} = (x_1,\ldots,x_N)$ --- временной ряд длины $N$. 
+
+Рассмотрим ортогональный базис, состоящий из
+векторов $\left(\cos{2\pi n\frac{k}{N}},\ n=1,\ldots,N\right)^\mathrm{T}$ и $\left(\sin{2\pi n\frac{k}{N}},\ n=1,\ldots,N\right)^\mathrm{T}$, при $k=0,\ldots, \Big\lfloor \frac{N}{2} \Big\rfloor$. 
+
+Разложение Фурье по тригонометрическому базису:
+
+$$x_n = C_0 + \sum_{k=1}^{\lfloor \frac{N}{2} \rfloor}\{C_k \cdot \cos{\Big( 2\pi n \frac{k}{N} \Big)} + S_k \cdot \sin{\Big(2\pi n\frac{k}{N} \Big)}\}, \ \text{где} \  n =1, \ldots, N.$$
+
+
+Эквивалентное представление разложения Фурье:
+$$x_n = A_0 + \sum_{k=1}^{\lfloor \frac{N}{2} \rfloor} A_k \cos\Big( 2\pi n \frac{k}{N}+\phi_k \Big), \ \text{где} \ A_k^2 = C_k^2 + S_k^2, \ A_0=c_0.$$
+
+По коэффициентам $A_k$ можно понять, как ведет себя ряд. 
+
+**Периодограмма** -- функция от частоты, заданная на решетке:
+
+$$\Pi\Big( \frac{k}{N} \Big) =\frac{N}{2}\begin{cases} 2A_0^2 & \text{если} \  k = 0\\ 2A_\frac{N}{2}^2 & \text{если N - четное  и } k=\frac{N}{2} \\ A_k^2 & \text{иначе}\end{cases}$$
+
+Объяснение того, что на крайних частотах коэффициент другой, состоит в том, что квадраты норм этих косинусов в два раза больше.
+
+У периодограммы временного ряда есть разные нормировки. В частности, часто нет коэффициента $N$. В данном случае нормировка такая, чтобы квадрат евклидовой нормы временного ряда был равен сумме значений периодограммы:
+
+$$ \|\mathsf{X}\|^2 = \sum_{k=0}^{[N/2]} \Pi\left(\frac{k}{N}\right). $$
+
+На графиках частот на $N$ не умножают. Тогда сумма значений периодограммы будет равна средней сумме квадратов значений ряда.
+
+Таким образом, значение периодограммы в точке $k/N$ описывает вклад гармонической компоненты с частотой $ω=k/N$. По периодограмме можно понять, какие частоты есть в разложении Фурье данного ряда. 
+
+Также заметим, что с увеличением количества наблюдений N будет увеличиваться значение каждой частоты на сетке, при условии, что частота входит в разложение. 
+
+
+### Эффект растекания на примере синуса
+
+Если длина ряда не будет кратна периоду, то получим так называемое растекание частоты (frequency leakage).
+
+```{r chunk_name_1, fig.width=14, fig.height=8}
+N_1 <- 105 
+N_2 <- 1005
+freq <- 0.1 
+t_1 <- 1:N_1
+t_2 <- 1:N_2
+sin_1 <- sin(2 * pi * freq * t_1)
+sin_2 <- sin(2 * pi * freq * t_2)
+
+ts_sin_1 <- ts(sin_1, frequency = 10) 
+ts_sin_2 <- ts(sin_2, frequency = 10) 
+
+plot.ts(ts_sin_1, type="l",  main = "Синус c периодом 10, N=105")
+
+par(mfrow=c(2,1))
+spec.pgram(ts_sin_1, taper = 0, log="no", main = "Периодограмма синуса, N=105, период 10")
+spec.pgram(ts_sin_1, taper=0, log="no", demean=TRUE, detrend=TRUE, main="Периодограмма синуса, N=105, период 10 с demean и detrend")
+```
+
+```{r chunk_name_2, fig.width=14, fig.height=8}
+plot.ts(ts_sin_2, type="l",  main = "Синус c периодом 10, N=1005")
+
+par(mfrow=c(2,1))
+spec.pgram(ts_sin_2, taper = 0, log="no", main = "Периодограмма синуса, N=1005, период 10")
+spec.pgram(ts_sin_2, taper=0, log="no", demean=TRUE, detrend=TRUE, main="Периодограмма синуса, N=1005, период 10 с demean и detrend")
+```
+
+
+### Белый шум и его периодограмма
+
+**Белый шум** --- наблюдения независимые между собой и одинаково распределенные. Является стационарным процессом.
+
+Стационарный процесс в слабом смысле --- с.в. $\xi_k$ имеют одинаковое м.о (часто равное 0), одинаковую дисперсию и корреляция/ковариация зависит только от разницы во времени:  $\mathrm{Cov}(\xi_t,\xi_s) =  V(t-s)$.
+
+Периодограмма стационарного случайного процесса --- случайный набор чисел. Случ.процесс раскладывается по всем частотам. 
+
+Вид шума характеризуется математическим ожиданием периодограммы, т.е. тем, каков средний вклад тех или иных частот. 
+
+Если средний вклад всех частот одинаковый, то шум называется **белым**. 
+
+**Свойство периодограммы белого шума**: значение периодограммы имеет экспоненциальное распределение с одним и тем же средним. 
+
+***Почему важно, что экспоненциальное***: у экспоненциального распределения длинный хвост, т.е. часто встречаются большие значения. Поэтому периодограмма такая ’лохматая’. Также это объясняет, почему иногда большой случайный пик от шума можно принять за гармонику.
+
+М.о периодограммы белого шума --- константа. 
+
+
+```{r chunk_name_3, fig.width=14, fig.height=8}
+set.seed(1)
+
+wnoise_1 <- rnorm(100, 0, 1)
+
+par(mfrow=c(2,1))
+plot.ts(wnoise_1, type="l", main = "Белый шум, N=100")
+spec.pgram(wnoise_1, log='no', main = "Периодограмма белого шума")
+```
+
+```{r chunk_name_4, fig.width=14, fig.height=8}
+wnoise_2 <- rnorm(1000, 0, 1)
+
+par(mfrow=c(2,1))
+plot.ts(wnoise_2, type="l", main = "Белый шум, N=1000")
+spec.pgram(wnoise_2, log='no', main = "Периодограмма белого шума")
+```
+
+
+### Красный шум и его периодограмма
+
+Отличие красного шума от белого в том, что предыдущие значения влияют на следующие, т.е. имеют ненулевую корреляцию, в отличие от белого шума.
+
+Для красного шума чем меньше (ниже) частота, тем больше ее вклад.
+
+```{r chunk_name_5, fig.width=14, fig.height=8}
+set.seed(42)
+wnoise <- rnorm(1000, 0, 1)
+w0 <- wnoise[1]
+wnoise <- wnoise[2:1000]
+cor <- 0.8
+rnoise = Reduce(function(prev_v, next_v) cor * prev_v + next_v * sqrt(1 - cor^2), wnoise, w0, accumulate = T)
+
+par(mfrow=c(2,1))
+
+plot.ts(rnoise, type="l", main = "Красный шум, N=1000")
+spec.pgram(rnoise, log='no', main = "Периодограмма красного шума")
+```
+
+
+### Синус + белый шум
+
+Средний квадрат значений белого шума стремится к его дисперсии, т.е. к константе. Одновременно, средний квадрат значений белого шума равен сумме значений периодограммы (рассматриваем такую нормировку). 
+
+Но при увеличении длины ряда число слагаемых (число узлов решетки с шагом $\frac{1}{N}$) увеличивается, поэтому средние значения периодограммы шума уменьшаются (и стремятся к нулю). Значение же пика для гармоники не меняется (без растекания). 
+
+**Поэтому чем длиннее ряд, тем проще в нем увидеть периодики.**
+
+```{r chunk_name_6, fig.width=14, fig.height=8}
+set.seed(123) 
+n_1 <- 100 
+n_2 <- 1000
+t_1 <- 1:n_1
+t_2 <- 1:n_2
+freq <- 0.1  # Частота синуса
+amplitude <- 1 # Амплитуда синуса
+
+sin_wave_1 <- amplitude * sin(2 * pi * freq * t_1)
+white_noise_1 <- rnorm(n_1, mean = 0, sd = 1)
+
+sin_wave_2 <- amplitude * sin(2 * pi * freq * t_2)
+white_noise_2 <- rnorm(n_2, mean = 0, sd = 1)
+
+sin_white_noise_1000 <- sin_wave_2 + white_noise_2
+sin_white_noise_100 <- sin_wave_1 + white_noise_1
+
+par(mfrow=c(2,1))
+plot.ts(sin_white_noise_100, type="l", main = "Синус + белый шум, N=100")
+spec.pgram(sin_white_noise_100, log='no', main = "Периодограмма синус + белый шум, N=100")
+
+par(mfrow=c(2,1))
+plot.ts(sin_white_noise_1000, type="l", main = "Синус + белый шум, N=1000")
+spec.pgram(sin_white_noise_1000, log='no', main = "Периодограмма синус + белый шум, N=1000")
+```
+
+
+
+### Реальный временной ряд: продажи машин в Канаде с 1946-01 по 2024-12
+
+Рассмотрим временной ряд с продажами машин в Канаде с 1946-01 по 2024-12. 
+
+```{r chunk_name_real_ts, fig.width=14, fig.height=8}
+X20100001 <- read_delim("20100001.csv", delim = ";", escape_double = FALSE, trim_ws = TRUE)
+
+filtered_data <- X20100001 %>%
+  dplyr::filter(Ventes == "Nombre d'unités",
+         `Genre de véhicule` == "Total, véhicules automobiles neufs",
+         `Désaisonnalisation` == "Non désaisonnalisés",
+         `Origine de fabrication` == "Total, pays de fabrication",
+          GÉO == "Canada") %>%
+  select(VALEUR, `PÉRIODE DE RÉFÉRENCE`)
+
+series <- filtered_data$VALEUR
+series_ts <- ts(filtered_data$VALEUR, frequency = 12)
+
+dates <- seq(as.Date("1946-01-01"), as.Date("2024-12-01"), by = "month")
+data_plot <- data.frame(
+  date = dates,
+  value = series
+)
+
+ggplot(data_plot, aes(x = date, y = value)) +
+  geom_line() +
+  scale_x_date(labels = date_format("%Y-%m"), breaks = date_breaks("10 years")) +
+  labs(title = "Временной ряд с 1946-01 по 2024-12", x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+```
+
+Просадка в продажах в начале 80х скорее всего возникла из-за экономического кризиса в Канаде. 
+
+Выброс в 2020 году является ожидаемым, т.к. в этот год началась пандемия Covid-19.
+
+
+
+
+
+**Периодограмма без вычитания среднего и удаления линейного тренда**
+
+```{r chunk_name_8_1, fig.width=14, fig.height=8}
+spec.pgram(series_ts, log='no', demean=FALSE, detrend=FALSE, main = "Реальный ряд, demean=FALSE, detrend=FALSE")
+```
+
+Выделяются периодики (период 12 и 6), тренд. 
+
+**Периодограмма без удаления линейного тренда и с вычитанием среднего**
+
+```{r chunk_name_8_2, fig.width=14, fig.height=8}
+spec.pgram(series_ts, log='no', demean=TRUE, detrend=FALSE, main = "Реальный ряд, demean=TRUE, detrend=FALSE")
+```
+
+Периодики (период 12 и 6) стали лучше видны на графике. 
+
+
+**Периодограмма с удалением линейного тренда и вычитанием среднего**
+
+
+```{r chunk_name_8_3, fig.width=14, fig.height=8}
+spec.pgram(series_ts, log='no', demean=TRUE, detrend=TRUE, main = "Реальный ряд, demean=TRUE, detrend=TRUE")
+```
+
+
+Периодики (период 12 и 6) еще лучше выделяются, также виден незначительный вклад периодик с мешьними периодами: 4, 3, 2.4.
+
+
+## ACF
+
+ACF показывает, насколько значения сигнала в разные моменты времени коррелируют друг с другом. Помогает понять, как текущее значение сигнала связано с его прошлыми значениями.
+
+**Белый шум**
+
+Все значения автокорреляции (кроме лага 0) должны быть близки к нулю и находится внутри доверительного интервала. На графике ниже виден пик, выходящий за рамки доверительного интервала, но он является случайным. 
+
+```{r}
+set.seed(123)
+white_noise <- rnorm(1000)  
+acf(white_noise, main = "ACF для белого шума")
+```
+
+**ACF для данных с трендом**
+
+Автокорреляция медленно затухает с увеличением лага, оставаясь значимой на больших лагах.
+
+```{r}
+set.seed(123)
+trend_data <- 1:100 + rnorm(100, sd = 5)  # Линейный тренд + шум
+
+acf(trend_data, main = "ACF для данных с трендом")
+```
+
+
+**ACF для сезонных данных**
+
+Значимые пики появляются на лагах, кратных периоду сезонности.
+
+```{r}
+set.seed(123)
+seasonal_data <- sin(2 * pi * (1:100) / 12) + rnorm(100, sd = 0.2)  # Сезонность с периодом 12
+
+acf(seasonal_data, main = "ACF для сезонных данных")
+```
+
+
+## Линейные фильтры
+
+```{r}
+# Скользящее среднее (порядок 5), sides = 1 -- причинный, = 2 -- нет
+#moving_avg_1 <- function(x, order = 5) {
+#  stats::filter(x, rep(1 / order, order), sides = 1)}
+#moving_avg_2 <- function(x, order = 5) {
+#  stats::filter(x, rep(1 / order, order), sides = 2)}
+
+# Последовательные разности
+diff_filter <- function(x) {
+  diff(x, differences = 1)
+}
+
+afc <- function(filter, omega) {
+  k <- seq_along(filter) - 1
+  h <- function(o) sum(rev(filter) * exp(-k*1i * o))
+  abs(sapply(omega, h))
+}
+```
+
+
+Пусть $\mathsf{X}$ --- бесконечный временной ряд.
+
+$y_{j}=(\Phi(\mathsf{X}))_{j}=\sum\limits_{i=-\infty}^{\infty} h_{i} x_{j-i}$ --- линейный фильтр, где $ \{h_{i}\}$ --- импульсная характеристика. 
+
+Его характеристики:
+
+1. $H_{\Phi}(z)=\sum_{i} h_{i} z^{-i}$ --- передаточная функция (transfer function);
+
+2. $\left|H_{\Phi}(e^{i 2 \pi \omega})\right|=A_{\Phi}(\omega)$ --- амплитудно-частотная характеристика фильтра (АЧХ);
+
+3. $\phi_{\Phi}(\omega) = \mathrm{Arg}(H_{\Phi}(e^{i 2 \pi \omega}))$ --- фазово-частотная характеристика (ФЧХ).
+
+
+Пусть  $x_j = \cos(2\pi \omega j)$. Тогда:
+$$ y_j = (\Phi(\mathsf{X}))_{j}=A_{\Phi}(\omega) \cos \left(2 \pi \omega j+\phi_{\Phi}(\omega)\right).$$
+
+Так как линейный фильтр --- линейное преобразование, то фильтр, примененный к сумме некоторых слагаемых (например, гармоник), равен сумме фильтров, примененных к каждому слагаемому по-отдельности.
+
+Если у ряда $\mathsf{X}$ периодограмма $\Pi_\mathsf{X}(\omega)$, тогда после применения фильтра имеем ряд $\mathsf{Y}$ и его периодограмма $\Pi_\mathsf{Y}(\omega)=A^2_{\Phi}(\omega)\Pi_\mathsf{X}(\omega)$.
+
+### АЧХ для различных фильтров
+
+```{r}
+moving_avg_filter <- rep(1 / 5, 5) # Вектор коэффициентов фильтра
+#freq <- seq(0, pi, 0.001)
+#omega <- freq/2/pi
+#plot(afc(moving_avg_filter, freq) ~ omega, type="l")
+
+afc_m_avg <- freqz(moving_avg_filter, fs = 1)
+
+plot(afc_m_avg$w, abs(afc_m_avg$h), type = "l", 
+     xlab = "Частота", ylab = "Амплитуда", 
+     main = "АЧХ фильтра скользящего среднего c шириной окна 5")
+
+
+moving_avg_filter_50 <- rep(1 / 50, 50)
+afc_m_avg_50 <- freqz(moving_avg_filter_50)
+
+plot(afc_m_avg_50$w / (2 * pi), abs(afc_m_avg_50$h), type = "l", 
+     xlab = "Частота", ylab = "Амплитуда", 
+     main = "АЧХ фильтра скользящего среднего c шириной окна 50")
+
+
+diff_filter_coef <- c(1, -1)
+#freq <- seq(0, pi, 0.001)
+#omega <- freq/2/pi
+#plot(afc(diff_filter_coef, freq) ~ omega, type="l", main = "АЧХ для разностного фильтра")
+
+afc_diff <- freqz(diff_filter_coef)
+
+plot(afc_diff$w / (2 * pi), abs(afc_diff$h), type = "l", 
+     xlab = "Частота", ylab = "Амплитуда", 
+     main = "АЧХ для разностного фильтра")
+```
+
+**Скользящее среднее**
+
+Для $M = 2k +1$ фильтр выглядит следующим образом: $y_n = \frac{1}{M}\sum\limits_{i=-k}^{k}x_{i+n}$. 
+
+Имеет один параметр $M$ --- ширина окна (порядок скользящего среднего) и коэффициенты (импульсную характеристику), равные $1/M$. 
+
+Для скользящего среднего чем больше ширина окна $M$, тем быстрее АЧХ убывает (со скоростью $1/M$). 
+
+АЧХ равна нулю в точках $k/M$. Таким образом, скользящее среднее подавляет частоты периодик, которые имеют период, делящий длину окна нацело.
+
+**Последовательные разности**
+
+Фильтр выглядит следующим образом: $y_n =x_n - x_{n-1}$, т.е. импульсная характеристика равна равна $(1, -1)$.
+
+При переходе к последовательным разностям будут подавлены низкие частоты, полностью должна уйти константа, так как значение АЧХ в нулевой частоте равно 0. Таким образом, если ряд был суммой линейного тренда, периодической компоненты и шума, то тренд после дифференцирования действительно превращается в константу, но одновременно увеличивается шум (его высокочастотная часть) и даже возможно, что периодическая компонента перестанет быть видима на фоне шума.
+
+
+### Синус с периодом 20
+
+```{r chunk_name_9, fig.width=14, fig.height=8}
+set.seed(123)
+n <- 100  
+time <- 1:n
+sin_wave <- sin(2 * pi * time / 20) 
+
+
+sin_moving_avg_2 <- runmean(sin_wave, k = 5, endrule = "mean", align = "center")
+sin_moving_avg_1 <- movavg(sin_wave, n = 5, type = "s")
+sin_diff <- diff_filter(sin_wave)
+
+df <- data.frame(
+  Time = c(time, time, time[-1], time),
+  Value = c(sin_wave, sin_moving_avg_1, sin_diff, sin_moving_avg_2),
+  Type = factor(c(rep("Sin Wave", n), rep("Moving Avg causal (order = 5)", n), rep("Difference", n-1), rep("Moving Avg (order = 5)", n)),
+                levels = c("Sin Wave", "Moving Avg causal (order = 5)", "Moving Avg (order = 5)", "Difference")) 
+)
+
+
+ggplot(df, aes(x = Time, y = Value, color = Type)) +
+  geom_line() +
+  labs(title = "Sin Wave and Filters",
+       x = "Time",
+       y = "Value",
+       color = "Filter Type") +  
+  theme_bw() 
+```
+
+Так как действие фильтра приводит к умножение амплитуды косинуса на значение АЧХ, периодограмма результата применения фильтра равна периодограмме исходного ряда, умноженной на квадрат АЧХ.
+
+
+```{r chunk_name_11, fig.width=14, fig.height=8}
+par(mfrow = c(2, 2))  
+
+spec.pgram(sin_wave, log = 'no', detrend = FALSE, main = "Периодограмма синуса", col = "blue")
+
+spec.pgram(sin_moving_avg_1, log = 'no', detrend = FALSE, main = "Периодограмма после скользящего среднего (причинный)", col = "red")
+
+spec.pgram(sin_moving_avg_2, log = 'no', detrend = FALSE, main = "Периодограмма после скользящего среднего", col = "green")
+
+spec.pgram(sin_diff, log = 'no', detrend = FALSE, main = "Периодограмма после разностного фильтра", col = "purple")
+```
+
+
+### Синус с периодом 20 + белый шум + линейный тренд
+
+```{r chunk_name_14, fig.width=14, fig.height=8}
+set.seed(123)
+n <- 500  
+time <- 1:n
+sin_wave <- 5 * sin(2 * pi * time / 20) 
+white_noise <- rnorm(n, mean = 0, sd = 1)
+sin_noise <- sin_wave + white_noise + 0.5 * time 
+
+sin_noise_moving_avg_1 <- movavg(sin_noise, n = 50, type = "s")
+sin_noise_moving_avg_2 <- runmean(sin_noise, k = 50, endrule = "mean", align = "center")
+sin_noise_diff <- diff(sin_noise)  
+
+df <- data.frame(
+  Time = c(time, time, time[-1], time),
+  Value = c(sin_noise, sin_noise_moving_avg_1, sin_noise_diff, sin_noise_moving_avg_2),
+  Type = factor(c(rep("Sin + noise", n), rep("Moving Avg causal (order = 50)", n), rep("Difference", n-1), rep("Moving Avg (order = 50)", n)),
+                levels = c("Sin + noise", "Moving Avg causal (order = 50)", "Moving Avg (order = 50)", "Difference")) 
+)
+
+ggplot(df, aes(x = Time, y = Value, color = Type)) +
+  geom_line(data = subset(df, Type == "Sin + noise"), size = 0.5, alpha = 1) +
+  geom_line(data = subset(df, Type == "Moving Avg causal (order = 50)"), size = 1, alpha = 1) +
+  geom_line(data = subset(df, Type == "Difference"), size = 1, alpha = 1) +
+  geom_line(data = subset(df, Type == "Moving Avg (order = 50)"), size = 1, alpha = 1) +
+  labs(title = "Sin + noise and Filters",
+       x = "Time",
+       y = "Value",
+       color = "Filter Type") +  
+  theme_bw()
+```
+
+```{r chunk_name_14_2, fig.width=14, fig.height=8}
+par(mfrow = c(2, 2))  
+
+spec.pgram(sin_noise, log = 'no', detrend = FALSE, main = "Периодограмма синуса + шума", col = "blue")
+
+spec.pgram(sin_noise_moving_avg_1, log = 'no', detrend = FALSE, main = "Периодограмма после скользящего среднего (причинный)", col = "red")
+
+spec.pgram(sin_noise_moving_avg_2, log = 'no', detrend = FALSE, main = "Периодограмма после скользящего среднего", col = "green")
+
+spec.pgram(sin_noise_diff, log = 'no', detrend = FALSE, main = "Периодограмма после разностного фильтра", col = "purple")
+```
+
+### Реальный временной ряд
+
+```{r chunk_name_15, fig.width=14, fig.height=8}
+ggplot(data_plot, aes(x = date, y = value)) +
+  geom_line() +
+  scale_x_date(labels = date_format("%Y-%m"), breaks = date_breaks("10 years")) +
+  labs(title = "Временной ряд с 1946-01 по 2024-12", x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+spec.pgram(series_ts, log='no', demean=FALSE, detrend=FALSE, main = "Реальный ряд, demean=FALSE, detrend=FALSE")
+
+spec.pgram(series_ts, log='no', demean=TRUE, detrend=TRUE, main = "Реальный ряд, demean=TRUE, detrend=TRUE")
+```
+
+
+
+**Убираем влияние тренда**
+
+Для выделения тренда у ряда с сезонностью с помощью скользящего среднего нужно взять окно кратное периоду. 
+
+
+```{r chunk_name_16, fig.width=14, fig.height=8}
+
+ma <- runmean(series_ts, k = 36, endrule = "mean", align = "center")
+ost <- series_ts - ma
+
+par(mfrow = c(2, 1))  
+# Периодограмма ряда после применения скользящего среднего
+spec.pgram(ma, log='no', demean = FALSE, detrend = FALSE, main = "Периодограмма ряда после применения скользящего среднего")
+
+# Периодограмма остатка ряда (из исходного ряда вычитаем ряд, полученный применением скользящего среднего с шириной окна 36)
+spec.pgram(ost, log='no', demean = FALSE, detrend = FALSE, main = "Периодограмма остатка ряда")
+```
+
+После применения фильтра остались только низкие частоты (тренд), все остальные частоты больше не видны.
+
+
+**АЧХ**
+
+```{r chunk_name_18, fig.width=14, fig.height=8}
+moving_avg_filter_real_ts <- rep(1 / 36, 36) 
+
+afc_m_avg_36 <- freqz(moving_avg_filter_real_ts, fs = 1)
+
+plot(afc_m_avg_36$w, abs(afc_m_avg_36$h), type = "l", 
+     xlab = "Частота", ylab = "Амплитуда", 
+     main = "АЧХ фильтра скользящего среднего c шириной окна 36")
+```
+
+## SSA
+
+```{r chunk_name_19, fig.width=14, fig.height=8}
+N <- 100  
+t <- 1:N  
+exp_series <- exp(0.05 * t)
+poly_series <- 2 * t + 5 
+cos_series <- cos(2 * pi * t / 20)
+
+exp_poly_series <- exp_series * poly_series
+exp_cos_series <- exp_series * cos_series
+poly_cos_series <- poly_series * cos_series
+exp_poly_cos_series <- exp_series * poly_series * cos_series
+
+analyze_series <- function(series, series_name) {
+  s <- ssa(series, svd.method = "svd")
+  #print(s$sigma)
+  plot(s, type = "values", main = paste("Сингулярные числа для", series_name))
+}
+
+analyze_series(exp_series, "экспоненциального ряда, rank=1")
+analyze_series(poly_series, "линейного ряда, rank=2")
+analyze_series(cos_series, "косинусного ряда, rank=2")
+analyze_series(exp_poly_series, "произведения экспоненты и линейной функции, rank=2")
+analyze_series(exp_cos_series, "произведения экспоненты и косинуса, rank=2")
+analyze_series(poly_cos_series, "произведения линейной функции и косинуса, rank=4")
+analyze_series(exp_poly_cos_series, "произведения экспоненты, линейной функции и косинуса, rank=4")
+```
+
+###  Пример с точной разделимостью
+
+```{r chunk_name_20, fig.width=14, fig.height=8}
+N <- 99
+t <- 1:N
+omega1 <- 1/25
+omega2 <- 1/10
+T1 <- 1/omega1
+T2 <- 1/omega2
+
+L <- 50  
+K <- N - L + 1  
+
+ts_1 <- 5 * cos(2 * pi * omega1 * t)
+ts_2 <- cos(2 * pi * omega2 * t)
+series <- ts_1 + ts_2
+
+plot(series, type="l")
+
+s <- ssa(series, L = L, svd.method = "svd")
+
+plot(s, type = "values", main = "Сингулярные числа")
+
+plot(s, type = "vectors", idx = 1:6, main = "Собственные векторы")
+plot(s, type = "paired", idx = 1:10, plot.contrib = FALSE)
+plot(wcor(s, groups = 1:10))
+groups <- list(
+  cos1 = 1:2,  
+  cos2 = 3:4  
+)
+reconstructed <- reconstruct(s, groups)
+plot(reconstructed, plot.type = "separate", main = "Разделенные компоненты")
+```
+
+### Пример c разделимостью по вкладу
+
+```{r chunk_name_21, fig.width=14, fig.height=8}
+N <- 99
+t <- 1:N
+
+a <- 2
+b <- 10
+alpha <- 0.02
+omega <- 1/6
+
+
+series <- (a * t + b) +  exp(alpha * t) * cos(2 * pi * omega * t)
+plot(series, type="l")
+
+s <- ssa(series, L = 20, svd.method = "svd")
+
+plot(s, type = "values", main = "Сингулярные числа")
+
+plot(s, type = "vectors", idx = 1:10, main = "Собственные векторы")
+plot(s, type = "paired", idx = 1:15, plot.contrib = FALSE)
+plot(wcor(s, groups = 1:15))
+
+groups <- list(
+  period = 2:3, trend = c(1,4) 
+)
+
+reconstructed <- reconstruct(s, groups)
+plot(reconstructed, plot.type = "separate", main = "Смешанные компоненты")
+```
+
+### Пример без точной разделимости и без разделимости по вкладу
+
+```{r chunk_name_23_1, fig.width=14, fig.height=8}
+N <- 99
+t <- 1:N
+
+a <- 2
+b <- 10
+alpha <- 0.05
+omega <- 1/20
+
+
+series <- (a * t + b) +  exp(alpha * t) * cos(2 * pi * omega * t)
+plot(series, type="l")
+
+s <- ssa(series, L = 20, svd.method = "svd")
+
+plot(s, type = "values", main = "Сингулярные числа")
+
+plot(s, type = "vectors", idx = 1:10, main = "Собственные векторы")
+plot(s, type = "paired", idx = 1:15, plot.contrib = FALSE)
+plot(wcor(s, groups = 1:15))
+
+groups <- list(
+  period = 2:3, trend = c(1,4) 
+)
+
+reconstructed <- reconstruct(s, groups)
+plot(reconstructed, plot.type = "separate", main = "Смешанные компоненты")
+```
+
+
+
+### SSA на реальном ряде 
+
+```{r chunk_name_ts_ssa, fig.width=14, fig.height=8}
+L <- length(series_ts) %/% 3
+ssa_result <- ssa(series_ts, L = L)
+
+plot(ssa_result, type = "values", main = "Сингулярные числа")
+plot(ssa_result, type = "vectors", idx = 1:40, main = "Собственные векторы")
+plot(ssa_result, type = "series", groups = 1:40, main = "Восстановленные ряды")
+plot(ssa_result, type = "paired", idx = 1:40, plot.contrib = FALSE)
+
+plot(wcor(ssa_result, groups = 1:40),
+          scales = list(at = c(10, 20, 30, 40)))
+
+r <- reconstruct(ssa_result,
+                      groups = list(Trend = c(1, 4, 7:13, 20:22),
+                                    Seasonality = c(2:3, 5:6, 14:19, 26:27, 35:36)))
+
+plot(r, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+```
+
+Выделилось: сложный тренд, периодики (периоды 12, 6, 4, 3, 2.4) и красный шум.
+
+**Остаток и его периодограмма**
+
+```{r chunk_name_ts_ssa_1, fig.width=14, fig.height=8}
+plot(series_ts - r$Trend - r$Seasonality, type ='l', main = "Остаток ряда")
+spec.pgram(series_ts - r$Trend - r$Seasonality, log='no', demean=FALSE, detrend=FALSE, main = "Периодограмма остатка ряда")
+```
+
+
+#### Автогруппировка для выделения тренда
+
+Получилось то же самое, что и вручную.
+
+```{r chunk_name_ts_ssa_2, fig.width=14, fig.height=8}
+groups <- grouping.auto(ssa_result, base = "series",  groups = 1:30,
+                   freq.bins = list(trend = 0.03),  
+                   threshold = 0.8) 
+print(groups$trend)
+plot(groups, order = TRUE, type = "b")
+
+auto_r <- reconstruct(ssa_result, groups = groups)
+
+plot(auto_r, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+```
+
+### FOSSA 
+
+```{r chunk_name_ts_fossa, fig.width=14, fig.height=8}
+fossa_result <- fossa(ssa_result, 
+                      nested.groups = list( c(1, 4, 7:13, 20:22), c(2:3, 5:6, 14:19, 26:27, 35:36)))
+
+plot(fossa_result, type = "values", main = "Сингулярные числа")
+plot(fossa_result, type = "vectors", idx = 1:40, main = "Собственные векторы")
+plot(fossa_result, type = "series", groups = 1:40, main = "Восстановленные  ряды")
+plot(fossa_result, type = "paired", idx = 1:40, plot.contrib = FALSE)
+
+plot(wcor(fossa_result, groups = 1:40),
+          scales = list(at = c(10, 20, 30, 40)))
+
+r_fss <- reconstruct(fossa_result, groups = list(Seasonality = c(1:14), Trend = c(15:22, 26, 27, 35, 36)))
+
+plot(r_fss, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+```
+
+
+#### Автогруппировка для выделения тренда
+
+Получилось практически то же самое, что и вручную, отличие только в 37 компоненте.
+
+```{r}
+groups_fss <- grouping.auto(fossa_result, base = "series",  groups = 1:40,
+                   freq.bins = list(trend = 0.03),  
+                   threshold = 0.8) 
+
+print(groups_fss$trend)
+plot(groups_fss, order = TRUE, type = "b")
+
+auto_r_fss <- reconstruct(fossa_result, groups = groups_fss)
+```
+
+
+**Остаток и его периодограмма**
+
+```{r chunk_name_fossa_2, fig.width=14, fig.height=8}
+plot(series_ts - r_fss$Trend - r_fss$Seasonality, type ='l')
+spec.pgram(series_ts - r_fss$Trend - r_fss$Seasonality, log='no', demean=FALSE, detrend=FALSE)
+```
+
+
+### Сравнение трендов SSA и FOSSA
+
+```{r chunk_name_ts_auto, fig.width=14, fig.height=8}
+df <- data.frame(
+  time = dates,
+  original = as.numeric(series_ts),
+  manual_trend = as.numeric(r$Trend),
+  fss_trend = as.numeric(r_fss$Trend),
+  auto_fss_trend = as.numeric(auto_r_fss$trend))
+
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = original, color = "Исходный ряд")) +
+  geom_line(aes(y = fss_trend, color = "Тренд FOSSA (ручная группировка)"), 
+            size = 1.2, linetype = "solid") +
+  geom_line(aes(y = auto_fss_trend, color = "Тренд FOSSA (автогруппировка)"), 
+            size = 1.2, linetype = "solid") +
+  geom_line(aes(y = manual_trend, color = "Тренд SSA (ручная группировка)"), 
+            size = 1.2, linetype = "solid") +
+  scale_color_manual(values = c(
+    "Исходный ряд" = "#4040bf",
+    "Тренд FOSSA (ручная группировка)" = "blue",
+    "Тренд SSA (ручная группировка)" = "red",
+    "Тренд FOSSA (автогруппировка)" = "purple"
+  )) +
+  labs(title = "Сравнение трендов",
+       x = "Время", y = "Значение") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+```
+
+
+### Логорифмирование ряда
+
+Прологорифмируем ряд, так как модель похожа на мультипликативную.
+
+```{r chunk_name_ts_ssa_log, fig.width=14, fig.height=8}
+ssa_result_log <- ssa(log(series_ts), L=L)
+plot(ssa_result_log, type = "values", main = "Сингулярные числа")
+plot(ssa_result_log, type = "vectors", idx = 1:40, main = "Собственные векторы")
+plot(ssa_result_log, type = "series", groups = 1:40, main = "Восстановленные  ряды")
+plot(ssa_result_log, type = "paired", idx = 1:40, plot.contrib = FALSE)
+
+plot(wcor(ssa_result_log, groups = 1:40),
+          scales = list(at = c(10, 20, 30, 40)))
+
+groups <- grouping.auto(ssa_result_log, base = "series",  groups = 1:40,
+                   freq.bins = list(trend = 0.03),  
+                   threshold = 0.8) 
+print(groups$trend)
+
+r_log <- reconstruct(ssa_result_log,
+                      groups = list(Trend = c(1, 2,  7:10, 14, 18, 21, 24, 32),
+                                    Seasonality = c(3:6, 11, 12, 22, 23, 25, 26)))
+
+plot(r_log, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+```
+
+### Box-cox transformation реального ряда 
+
+```{r chunk_name_ts_ssa_bc, fig.width=14, fig.height=8}
+lambda_gue <- BoxCox.lambda(series_ts, method = "guerrero")
+cat("Оптимальная lambda:", lambda_gue, "\n")
+
+bc_gue <- BoxCox(series_ts, lambda_gue)
+
+ssa_result_bc <- ssa(bc_gue, L = L)
+plot(ssa_result_bc, type = "values", main = "Сингулярные числа")
+plot(ssa_result_bc, type = "vectors", idx = 1:40, main = "Собственные векторы")
+plot(ssa_result_bc, type = "series", groups = 1:40, main = "Восстановленные  ряды")
+plot(ssa_result_bc, type = "paired", idx = 1:40, plot.contrib = FALSE)
+
+plot(wcor(ssa_result_bc, groups = 1:40), scales = list(at = c(10, 20, 30, 40)))
+
+groups <- grouping.auto(ssa_result_bc, base = "series",  groups = 1:40,
+                   freq.bins = list(trend = 0.03),  
+                   threshold = 0.8) 
+print(groups$trend)
+
+r_bc <- reconstruct(ssa_result_bc,
+                    groups = list(Trend = c(1, 2,  7:11, 14:16),
+                                  Seasonality = c(3:6, 12, 13, 22, 23, 30, 31, 34, 35)))
+
+
+plot(r_bc, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+```
+
+
+### Сравнение трендов, выделенных после логарифмирования и преобразования Box-cox
+
+```{r chunk_name_bc_log, fig.width=14, fig.height=8}
+df <- data.frame(
+  time = dates,
+  bc = as.numeric(bc_gue),
+  log_series = as.numeric(log(series_ts)),
+  trend_bc_auto = as.numeric(auto_r_fss$trend),
+  log_trend = as.numeric(r_log$Trend), 
+  bc_trend = as.numeric(r_bc$Trend))
+
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = bc, color = "Series Box-Cox")) +
+  geom_line(aes(y = bc_trend, color = "Тренд SSA (Box-cox)"), 
+            size = 1.2, linetype = "solid") +
+  scale_color_manual(values = c(
+    "Series Box-Cox" = "#4040bf",
+    "Тренд SSA (Box-cox)" = "purple"
+  )) +
+  labs(x = "Время", y = "Значение") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = log_series, color = "Series log")) +
+  geom_line(aes(y = log_trend, color = "Тренд SSA (log)"), 
+            size = 1.2, linetype = "solid") +
+  scale_color_manual(values = c(
+    "Series log" = "#4040bf",
+    "Тренд SSA (log)" = "red"
+  )) +
+  labs(x = "Время", y = "Значение") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+```
+```{r chunk_name_bc_log_ssa, fig.width=14, fig.height=8}
+df <- data.frame(
+  time = dates,
+  original = as.numeric(series_ts),
+  manual_trend = as.numeric(r$Trend),
+  log_trend = as.numeric(exp(r_log$Trend)),
+  bc_trend = as.numeric(InvBoxCox(r_bc$Trend, lambda = lambda_gue)))
+
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = original, color = "Исходный ряд")) +
+  geom_line(aes(y = log_trend, color = "Тренд SSA (log)"), 
+            size = 1.2, linetype = "solid") +
+  geom_line(aes(y = bc_trend, color = "Тренд SSA (Box-Cox)"), 
+            size = 1.2, linetype = "solid") +
+  geom_line(aes(y = manual_trend, color = "Тренд SSA"), 
+            size = 1.2, linetype = "solid") +
+  scale_color_manual(values = c(
+    "Исходный ряд" = "#4040bf",
+    "Тренд SSA (log)" = "blue",
+    "Тренд SSA" = "red",
+    "Тренд SSA (Box-Cox)" = "#8bd82d"
+  )) +
+  labs(title = "Сравнение трендов",
+       x = "Время", y = "Значение") +
+  theme_minimal() 
+```
+
+
+### Временной ряд и его тренд, выделенный разными способами
+
+**HP-фильтр, LOESS и LOWESS**
+
+```{r chunk_name_ts, fig.width=14, fig.height=8}
+mpf_filter <- function(series, L) {
+  N <- length(series)
+  ssa_obj <- ssa(series, L)
+  U1 <- ssa_obj$U[, 1]  # Первый собственный вектор
+  
+  filtered_series <- numeric(N)
+  
+  for (s in 1:N) {
+    sum_val <- 0
+    weight_sum <- 0
+    for (j in 1:L) {
+      for (l in 1:L) {
+        idx <- s + j - l
+        if (idx >= 1 && idx <= N) {  # Проверка на выход за пределы ряда
+          sum_val <- sum_val + U1[j] * U1[l] * series[idx]
+          weight_sum <- weight_sum + U1[j] * U1[l]
+        }
+      }
+    }
+    filtered_series[s] <- sum_val / weight_sum  # Нормализация по доступным весам
+    #print(weight_sum)
+  }
+  
+  return(filtered_series)
+}
+
+filtered_series <- mpf_filter(series_ts, L = 24)
+
+trend_log <- exp(r_log$Trend)
+trend <- r$Trend
+
+data_plot <- data.frame(
+  date = dates,
+  original = as.numeric(series_ts),   # Исходный ряд
+  trend = as.numeric(trend),         # SSA Тренд
+  trend_log = as.numeric(trend_log), 
+  mpf = as.numeric(filtered_series), 
+  ma1_12 = as.numeric(movavg(series_ts, n = 36, type = "s")),      # MA 1
+  ma2_12 = as.numeric(runmean(series_ts, k = 36, endrule = "mean", align = "center")), # MA 2
+  mm = as.numeric(runmean(runmed(series_ts, k = 35), k = 36))
+)
+
+y <- as.numeric(series_ts)
+
+# HP-фильтр (Hodrick-Prescott)
+hp_result <- hpfilter(y, type = "lambda", freq = 14400)  
+data_plot$hp_trend <- hp_result$trend
+
+# LOESS (локальная регрессия)
+loess_span <- 0.25  # параметр сглаживания 
+loess_fit <- loess(y ~ time(y), span = loess_span, degree = 2)
+loess_fit_sym <- loess(y ~ time(y), span = loess_span, family = "symmetric", degree = 1)
+
+data_plot$loess_trend <- predict(loess_fit)
+data_plot$loess_trend_sym <- predict(loess_fit_sym)
+
+# LOWESS 
+lowess_fit <- lowess(time(y), y, f = loess_span, iter = 1)
+data_plot$lowess_trend <- lowess_fit$y
+
+
+ggplot(data_plot, aes(x = date)) +
+  geom_line(aes(y = trend, color = "SSA Тренд"), size = 0.8) +
+  geom_line(aes(y = original, color = "Исходный ряд"), size = 0.3) +
+  geom_line(aes(y = hp_trend, color = "HP-фильтр"), size = 0.8) +
+  geom_line(aes(y = loess_trend, color = "LOESS"), size = 0.8) +
+  geom_line(aes(y = loess_trend_sym, color = "LOESS SYM"), size = 0.8) +
+  geom_line(aes(y = lowess_trend, color = "LOWESS"), size = 0.8) +
+  scale_x_date(labels = date_format("%Y-%m"), breaks = date_breaks("10 years")) +
+  scale_color_manual(values = c("Исходный ряд" = "#4040bf",
+                                 "SSA Тренд" = "red",
+                                 "HP-фильтр" = "#8bd82d",
+                                 "LOESS SYM" = "purple",
+                                 "LOESS" = "blue",
+                                 "LOWESS" = "#ff9a06"
+                                 ))+
+  labs(title = "Временной ряд и его тренд, выделенный разными способами",
+       y = "Значение") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+```
+
+
+
+
+**Скользящее среднее и скользящая медиана**
+
+```{r chunk_name_ts_1, fig.width=14, fig.height=8}
+ggplot(data_plot, aes(x = date)) +
+  geom_line(aes(y = trend, color = "SSA Тренд"), size = 0.8) +
+  geom_line(aes(y = original, color = "Исходный ряд"), size = 0.3) +
+  geom_line(aes(y = mm, color = "Moving med (order 36)"), size = 0.8) +
+  geom_line(aes(y = ma2_12, color = "Moving avg (order 36)"), size = 0.8) +
+  scale_x_date(labels = date_format("%Y-%m"), breaks = date_breaks("10 years")) +
+  scale_color_manual(values = c("Исходный ряд" = "#4040bf",
+                                "SSA Тренд" = "red",
+                                "Moving med (order 36)" = "#88cd32",
+                                "Moving avg (order 36)" = "orange"
+                                 ))+
+  labs(title = "Временной ряд и его тренд, выделенный разными способами",
+       y = "Значение") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+
+```
+
+**Middle point фильтр и SSA Тренд**
+
+```{r chunk_name_ts_2, fig.width=14, fig.height=8}
+ggplot(data_plot, aes(x = date)) +
+  geom_line(aes(y = original, color = "Исходный ряд"), size = 0.3) +
+  geom_line(aes(y = trend, color = "SSA Тренд"), size = 0.8) +
+  geom_line(aes(y = mpf, color = "Middle point фильтр"), size = 0.8) +
+  scale_x_date(labels = date_format("%Y-%m"), breaks = date_breaks("10 years")) +
+  scale_color_manual(values = c("Исходный ряд" = "#4040bf",
+                                "SSA Тренд" = "red",
+                                "Middle point фильтр" = "purple"
+                                 ))+
+  labs(title = "Временной ряд и его тренд, выделенный разными способами",
+       y = "Значение") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+```
+
+
+**SSA Тренд и Полиномиальный тренд**
+
+```{r chunk_name_ts_4, fig.width=14, fig.height=8}
+ggplot(data_plot, aes(x = date)) +
+  geom_line(aes(y = original, color = "Исходный ряд"), size = 0.3) +
+  geom_line(aes(y = trend, color = "SSA Тренд"), size = 0.8) +
+  geom_smooth(aes(y = original, color = "Полиномиальный тренд (deg = 24)"), 
+              method = "lm", formula = y ~ stats::poly(x, 24), se = FALSE, size = 0.8) +
+  scale_x_date(labels = date_format("%Y-%m"), breaks = date_breaks("10 years")) +
+  scale_color_manual(values = c("Исходный ряд" = "#4040bf",
+                                "SSA Тренд" = "red",
+                                "Полиномиальный тренд (deg = 24)" = "orange"
+                                 ))+
+  labs(title = "Временной ряд и его тренд, выделенный разными способами",
+       y = "Значение") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+```
+
+## Нахождение огибающей периодического ряда с помощью выделения тренда
+
+```{r chunk_name_23, fig.width=14, fig.height=8}
+set.seed(25)
+n <- 200
+time <- 1:n
+A <- cos(2 * pi * time / 200)  # Огибающая (косинус с маленькой частотой)
+phi <- pi / 2
+omega <- 0.1
+x <- A * cos(2 * pi * omega * time + phi)  # Модулированная синусоида
+x_2 <- 2 * x^2 
+
+
+ssa_res <- ssa(x_2, L = 20) 
+
+
+plot(ssa_res, type = "values", main = "Сингулярные числа")
+plot(ssa_res, type = "vectors", idx = 1:9, main = "Собственные векторы")
+plot(ssa_res, type = "series", groups = 1:9, main = "Восстановленные  векторы")
+plot(ssa_res, type = "paired", idx = 1:9, plot.contrib = FALSE)
+
+plot(wcor(ssa_res, groups = 1:9))
+
+rec <- reconstruct(ssa_res, 
+                      groups = list(Trend = c(1, 4, 7)))
+
+trend <- rec$Trend
+
+plot(rec, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+
+
+plot(time, x_2, type = "l", main = "Квадрат ряда", xlab = "Время", ylab = "Амплитуда")
+lines(time, trend, col = "red", lwd = 2)
+legend("topright", legend = c("Квадрат ряда", "Тренд (SSA)"), 
+       col = c("black", "red"), lty = c(1, 1), lwd = 2)
+
+plot(time, x, type = "l", main = "Модулированная синусоида", xlab = "Время", ylab = "Амплитуда")
+lines(time, abs(A), col = "#d8277e", lwd = 2, lty = 2)
+lines(time, sqrt(trend), col = "orange", lwd = 2, lty = 2)
+legend("topright", legend = c("Исходный ряд", "Истинная огибающая", "SSA огибающая"), 
+       col = c("black", "#d8277e", "orange"), lty = c(1, 2), lwd = 2)
+```
+
+## Оценивание поведения дисперсии шума с помощью выделения тренда
+ 
+```{r chunk_name_24, fig.width=14, fig.height=8}
+set.seed(123)
+n <- 200
+time <- 1:n
+f <- 1 + 0.5 * sin(2 * pi * time / 50)  # Функция, задающая изменение дисперсии
+sigma <- 0.1  # Дисперсия белого шума
+noise <- rnorm(n, mean = 0, sd = sigma * f)  # Гетероскедастичный шум
+
+noise_squared <- noise^2
+
+ssa_result <- ssa(noise_squared, L = 100)  # L - длина окна
+
+plot(ssa_result, type = "values", main = "Сингулярные числа")
+plot(ssa_result, type = "vectors", idx = 1:9, main = "Собственные векторы")
+plot(ssa_result, type = "series", groups = 1:9, main = "Восстановленные  векторы")
+plot(ssa_result, type = "paired", idx = 1:9, plot.contrib = FALSE)
+
+trend <- reconstruct(ssa_result, groups = list(1:3))$F1  
+
+estimated_variance <- trend
+
+plot(time, noise_squared, type = "l", main = "Квадрат шума", xlab = "Время", ylab = "Квадрат шума")
+lines(time, trend, col = "red", lwd = 2)
+legend("topright", legend = c("Квадрат шума", "Тренд (SSA)"), 
+       col = c("black", "red"), lty = c(1, 1), lwd = 2)
+
+
+data <- data.frame(time = time, noise = noise, variance = sqrt(estimated_variance))
+
+confidence_level <- 1.96  
+data$upper <- data$variance * confidence_level
+data$lower <- -data$variance * confidence_level
+
+ggplot(data, aes(x = time, y = noise)) +
+  geom_line(aes(y = noise), color = "black") +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "blue", alpha = 0.2) +
+  labs(title = "Шум с меняющейся дисперсией и доверительным интервалом",
+       x = "Время", y = "Шум") +
+  theme_minimal()
+```
+
+
+## Выделение тренда с помощью методов LOESS, LOWESS и HP-фильтра
+
+```{r chunk_name_ts_5, fig.width=14, fig.height=8}
+set.seed(123)
+n <- 288
+time <- 1:n
+trend <- 0.5 * time 
+noise <- rnorm(n, sd = 5)
+y <- trend + noise + 10 * sin(2 * pi * time / 12) 
+
+df <- data.frame(time = time, y = y, true_trend = trend)
+
+loess_fit <- loess(y ~ time, data = df, span = 0.3)
+df$loess_trend <- predict(loess_fit)
+
+hp_result <- hpfilter(y, type = "lambda", freq = 14400)  
+df$hp_trend <- hp_result$trend
+
+
+ggplot(df, aes(x = time, y = y)) +
+ geom_line(data = subset(df), size = 0.5, alpha = 1) +
+  geom_line(aes(y = true_trend, color = "Реальный тренд"), linewidth = 1) +
+  geom_line(aes(y = loess_trend, color = "LOESS"), linewidth = 1) +
+  geom_line(aes(y = hp_trend, color = "HP-фильтр"), linewidth = 1) +
+  scale_color_manual(values = c("Реальный тренд" = "purple",
+                                 "HP-фильтр" = "#8bd82d",
+                                 "LOESS" = "red"
+                                 ))+
+  labs(title = "Сравнение истинного тренда, LOESS-тренда и HP-тренда",
+       x = "Время", y = "Значение") +
+    theme_minimal() +
+  theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 16),
+    legend.title = element_text(size = 16),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+```
+
+
+**Проверка устойчивости к выбросам LOESS тренда**
+
+```{r chunk_name_ts_6, fig.width=14, fig.height=8}
+df_with_outliers <- df
+outlier_indices <- c(20, 50, 80, 100, 210)
+outlier_indices_2 <- c(5, 40, 120, 180, 250)
+df_with_outliers$y[outlier_indices] <- df_with_outliers$y[outlier_indices] + 50
+df_with_outliers$y[outlier_indices_2] <- df_with_outliers$y[outlier_indices_2] - 70
+
+
+loess_regular <- loess(y ~ time, data = df_with_outliers, span = 0.3)
+df_with_outliers$loess_regular <- predict(loess_regular)
+
+loess_robust <- loess(y ~ time, data = df_with_outliers, span = 0.3, 
+                      family = "symmetric", iterations = 4)
+df_with_outliers$loess_robust <- predict(loess_robust)
+
+
+hp_filter_outliers <- hpfilter(df_with_outliers$y, freq = 14400, type = "lambda")
+df_with_outliers$hp_trend <- hp_filter_outliers$trend
+
+ggplot(df_with_outliers, aes(x = time, y = y)) +
+  geom_line(data = subset(df_with_outliers), size = 0.5, alpha = 1) +
+  geom_line(aes(y = true_trend, color = "Реальный тренд"), linewidth = 0.8) +
+  geom_line(aes(y = loess_regular, color = "LOESS"), linewidth = 0.7) +
+  geom_line(aes(y = loess_robust, color = "LOESS ROBUST"), linewidth = 0.7) +
+  geom_line(aes(y = hp_trend, color = "HP-фильтр"), linewidth = 0.5) +
+  scale_color_manual(values = c("Реальный тренд" = "purple",
+                                "LOESS ROBUST" = "cyan", 
+                                 "HP-фильтр" = "#8bd82d",
+                                 "LOESS" = "red"
+                                 ))+
+  labs(title = "Сравнение устойчивого LOESS, LOESS и HP-фильтра на данных с выбросами",
+       x = "Время", y = "Значение") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    legend.position = "right",
+    legend.text = element_text(size = 16),
+    legend.title = element_text(size = 16),
+    legend.key.size = unit(2, "lines"),
+    legend.spacing.y = unit(0.5, "cm")
+  )
+```
+
+
+
+## Box-cox transformation
+
+```{r chunk_name_bc_model, fig.width=14, fig.height=8}
+set.seed(42)
+n <- 200
+time <- 1:n
+trend <- 5 + 0.5 * time
+series <- trend + trend * rnorm(n, sd = 0.1)
+
+df <- data.frame(
+  time = time,
+  series = series
+)
+
+lambda_gue <- BoxCox.lambda(df$series, method = "guerrero")
+df$bc_gue <- BoxCox(df$series, lambda_gue)
+df$bc_additive <- BoxCox(df$series, 0)
+
+ssa_result_no_bc <- ssa(series, L = 100)
+plot(ssa_result_no_bc, type = "values", main = "Сингулярные числа")
+plot(ssa_result_no_bc, type = "vectors", idx = 1:20, main = "Собственные векторы")
+#plot(ssa_result_no_bc, type = "paired", idx = 1:20, plot.contrib = FALSE)
+
+#plot(wcor(ssa_result_no_bc, groups = 1:30), scales = list(at = c(10, 20, 30)))
+
+r_bc_no <- reconstruct(ssa_result_no_bc, groups = list(Trend = c(1, 2)))
+
+ssa_result_bc <- ssa(df$bc_gue, L = 100)
+plot(ssa_result_bc, type = "values", main = "Сингулярные числа")
+plot(ssa_result_bc, type = "vectors", idx = 1:20, main = "Собственные векторы")
+#plot(ssa_result_bc, type = "paired", idx = 1:20, plot.contrib = FALSE)
+
+#plot(wcor(ssa_result_bc, groups = 1:30), scales = list(at = c(10, 20, 30)))
+
+r_bc <- reconstruct(ssa_result_bc, groups = list(Trend = c(1, 2)))
+
+cat("Оптимальная lambda:", lambda_gue, "\n")
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = series, color = "Исходный ряд")) +
+  geom_line(aes(y = bc_gue, color = "Box-Cox guerrero")) +
+  geom_line(aes(y = bc_additive, color = "Box-Cox λ=0")) +
+  labs(title = "Мультипликативная модель", y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Исходный ряд" = "blue", "Box-Cox guerrero" = "purple", "Box-Cox λ=0" = "red"))
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = bc_gue, color = "Box-Cox guerrero")) +
+  geom_line(aes(y = bc_additive, color = "Box-Cox λ=0")) +
+  labs(title = "Мультипликативная модель", y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Box-Cox guerrero" = "purple", "Box-Cox λ=0" = "red"))
+
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = series, color = "Исходный ряд")) +
+  geom_line(aes(y = r_bc_no$Trend, color = "SSA trend")) +
+  labs(title = "Мультипликативная модель", y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Исходный ряд" = "blue", "SSA trend" = "red"))
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = bc_gue, color = "Box-Cox guerrero")) +
+  geom_line(aes(y = r_bc$Trend, color = "SSA trend")) +
+  labs(title = "Мультипликативная модель после применения Box-Cox guerrero", y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Box-Cox guerrero" = "blue", "SSA trend" = "red"))
+```
+
+```{r chunk_name_bc_model_2, fig.width=14, fig.height=8}
+set.seed(42)
+n <- 200
+time <- 1:n
+trend <- time^2 + 10 
+series <- trend + sqrt(trend) * rnorm(n, sd = 40)
+
+df <- data.frame(
+  time = time,
+  series = series
+)
+
+lambda_gue <- BoxCox.lambda(df$series, method = "guerrero")
+
+df$bc_gue <- BoxCox(df$series, lambda_gue)
+df$bc_p <- BoxCox(df$series, 0.5)
+
+ssa_result_no_bc <- ssa(series, L = 100)
+plot(ssa_result_no_bc, type = "values", main = "Сингулярные числа")
+plot(ssa_result_no_bc, type = "vectors", idx = 1:20, main = "Собственные векторы")
+#plot(ssa_result_no_bc, type = "paired", idx = 1:20, plot.contrib = FALSE)
+
+#plot(wcor(ssa_result_no_bc, groups = 1:30), scales = list(at = c(10, 20, 30)))
+
+r_bc_no <- reconstruct(ssa_result_no_bc, groups = list(Trend = c(1, 2)))
+
+ssa_result_bc <- ssa(df$bc_gue, L = 100)
+plot(ssa_result_bc, type = "values", main = "Сингулярные числа")
+plot(ssa_result_bc, type = "vectors", idx = 1:20, main = "Собственные векторы")
+#plot(ssa_result_bc, type = "paired", idx = 1:20, plot.contrib = FALSE)
+
+#plot(wcor(ssa_result_bc, groups = 1:30), scales = list(at = c(10, 20, 30)))
+
+r_bc <- reconstruct(ssa_result_bc, groups = list(Trend = c(1, 2)))
+
+
+cat("Оптимальная lambda:", lambda_gue, "\n")
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = series, color = "Исходный ряд")) +
+  geom_line(aes(y = bc_gue, color = "Box-Cox guerrero")) +
+  labs(title = "Модель с sd ~ sqrt(trend)", y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Исходный ряд" = "blue", "Box-Cox guerrero" = "purple"))
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = bc_gue, color = "Box-Cox guerrero")) +
+  geom_line(aes(y = bc_p, color = "Box-Cox λ=0.5")) +
+  labs(title = "Модель с sd ~ sqrt(trend)", y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Box-Cox guerrero" = "purple", "Box-Cox λ=0.5" = "red"))
+
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = series, color = "Исходный ряд")) +
+  geom_line(aes(y = r_bc_no$Trend, color = "SSA trend")) +
+  labs(title = "Модель с sd ~ sqrt(trend)", y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Исходный ряд" = "blue", "SSA trend" = "red"))
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = bc_gue, color = "Box-Cox guerrero")) +
+  geom_line(aes(y = r_bc$Trend, color = "SSA trend")) +
+  labs(title = "Модель с sd ~ sqrt(trend) после применения Box-Cox guerrero", y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Box-Cox guerrero" = "blue", "SSA trend" = "red"))
+
+```
+
+
+## Projection SSA
+
+**Выделение полиномиального тренда**
+
+```{r chunk_name_ts_7, fig.width=18, fig.height=10}
+N <- 300
+tt <- (1:N) / N
+poly_degree <- 5
+
+F0 <- 2 + 5 * tt  + 0.05 * tt^2  + 10 * (tt - 0.5)^poly_degree
+
+F <- F0 + sin(2 * pi * (1:N) / 10) + rnorm(N, sd = 2)
+L <- 150
+
+dec <- ssa(F, L = L, column.projector = 3, row.projector = 3)
+
+plot(dec, type = "values", main = "Сингулярные числа")
+plot(dec, type = "vectors", idx = 1:20, main = "Собственные векторы")
+plot(dec, type = "series", groups = 1:20, main = "Восстановленные  векторы")
+plot(dec, type = "paired", idx = 1:16, plot.contrib = FALSE)
+
+plot(wcor(dec, groups = 1:30),
+          scales = list(at = c(10, 20, 30)))
+
+rec1 <- reconstruct(dec, 
+                      groups = list(Trend = 1:6))
+
+#rec1 <- reconstruct(dec, groups = list(Trend = seq_len(nspecial(dec))))
+
+fit1 <- rec1$Trend
+
+X <- matrix(NA, nrow = N, ncol = poly_degree)
+for (i in 1:poly_degree) {
+  X[, i] <- (1:N)^i
+}
+
+fit1_3b <- lm(fit1 ~ X)
+fit3b <- lm(F ~ X)
+
+li <- 1:199
+d <- data.frame(Time = li, 
+                Initial = F[li],
+                dproj = fit1[li],
+                dproj_reg = predict(fit1_3b)[li],
+                regr = predict(fit3b)[li],
+                trend = F0[li])
+
+d_melt <- melt(d, id.vars = "Time",
+               variable.name = "Series", value.name = "Value")
+
+ggplot(d_melt, aes(x = Time, y = Value, color = Series)) +
+  geom_line(linewidth = 0.8) +
+  scale_color_manual(values = c(
+    "Initial" = "#8995ef", #Исходный ряд
+    "dproj" = "#d8277e", #SSA proj тренд 
+    "dproj_reg" = "orange",#SSA proj тренд + регрессия
+    "regr" = "#8bd82d", #Полиномиальный тренд 
+    "trend" = "red" #Реальный тренд
+  )) +
+  labs(
+    title = "Projection SSA и полиномиальная регрессия",
+    x = "Время",
+    y = "Значение"
+  ) +
+  theme_bw() +
+  theme(legend.position = "right")
+```
+
+## Линейные рекуррентные формулы
+
+```{r}
+estimate_lrr <- function(series, r) {
+  regressors <- sapply(1:r, function(i) series[i:(length(series) - r - 1 + i)])
+  dep <- series[(r+1):length(series)]
+  lmres <- lm(dep ~ regressors-1)
+  print(coef(lmres))
+  charpoly <- c(-coef(lmres), 1)
+  print("characteristic polynom")
+  print(charpoly)
+  
+  roots <- polyroot(charpoly)
+  par()
+  plot(roots, xlim=c(-1, 1), ylim=c(-1, 1), asp = 1, col = 1:r, pch = 1:r)
+  print(roots)
+  angles <- seq(from = 0, to = 2*pi, length.out = 100)
+  lines(cos(angles), sin(angles), col = "pink")
+  
+  linear_comps <- sapply(roots, function(x) x^(1:length(series)))
+  qr.obj <- qr(linear_comps)
+  coefs <- qr.coef(qr.obj, series)
+  matplot(1:length(series), cbind(series, Re(linear_comps %*% coefs)), col=1:2, type = "b")
+}
+
+#N <- seq(from = -3 * pi, to = 3 * pi, length.out = 200)
+
+N <- 1:200
+```
+
+
+**$x\sin(2\pi x / 24)$**
+
+```{r}
+series1 <- N * sin(2 * pi * N / 24)
+plot(series1, type = "b")
+
+estimate_lrr(series1, 4)
+```
+
+```{r}
+s <- ssa(series1, L = 5, svd.method = "svd")
+
+l <- lrr(s, groups = list(1:4))
+
+cat("Линейная рекуррентная формула:\n")
+cat("x_{n+4} =", l[4], "* x_{n+3}", l[3], "* x_{n+2} + ", l[2], "* x_{n+1}", l[1], "* x_{n}\n")
+
+p <- length(l)
+reconstructed <- numeric(length(N))
+
+reconstructed[1:p] <- series1[1:p]
+
+for (n in (p+1):length(N)) {
+  reconstructed[n] <- sum(l * reconstructed[(n-p):(n-1)])
+}
+
+plot(N, series1, type="l", col="blue", lwd=2, main="Сравнение рядов")
+lines(N, reconstructed, col="red", lwd=3, lty=4)
+legend("topleft", legend=c("Оригинал", "Восстановленный"), 
+       col=c("blue", "red"), lty=c(1,2))
+
+cat("Корни характеристического полинома:\n")
+print(roots(l))
+
+plot(l)
+```
+
+
+```{r}
+r1 <- roots(l)[1]
+m <- Mod(r1)
+angle <- Arg(r1)
+basis <- cbind(
+  exp(N * log(m)) * cos(N*angle),
+  exp(N * log(m)) * sin(N*angle),
+  N * exp(N * log(m)) * cos(N*angle),
+  N * exp(N * log(m)) * sin(N*angle)
+)
+
+lm_obj <- lm(series1 ~ basis-1)
+print(lm_obj)
+summary(lm_obj)
+matplot(N, cbind(series1, basis %*% coef(lm_obj)), type = "b", col = 1:2)
+
+phase <- -atan2(coef(lm_obj)[4], coef(lm_obj)[3])
+fla <- sqrt(coef(lm_obj)[4]^2 + coef(lm_obj)[3]^2) * N * exp(N * log(m)) * cos(N*angle + phase)
+plot(fla, type = "l")
+```
+
+
+**$x^2\sin(2\pi x / 12)$**
+
+```{r}
+#series2 <- nn^2 * sin(nn * 4)
+series2 <- N^2 * sin(2 * pi * N / 12)
+plot(series2, type = "b")
+
+estimate_lrr(series2, 6)
+```
+
+
+```{r}
+s <- ssa(series2, L = 7, svd.method = "svd")
+
+l <- lrr(s, groups = list(1:6))
+
+cat("Линейная рекуррентная формула:\n")
+cat("x_{n+6} =", l[6], "* x_{n+5}", l[5], "* x_{n+4} + ", l[4], "* x_{n+3}", l[3], "* x_{n+2} + ", l[2], "* x_{n+1} ", l[1], "* x_{n}\n")
+
+p <- length(l)
+reconstructed <- numeric(length(N))
+
+reconstructed[1:p] <- series2[1:p]
+
+for (n in (p+1):length(N)) {
+  reconstructed[n] <- sum(l * reconstructed[(n-p):(n-1)])
+}
+
+plot(N, series2, type="l", col="blue", lwd=2, main="Сравнение рядов")
+lines(N, reconstructed, col="red", lwd=3, lty=4)
+legend("topleft", legend=c("Оригинал", "Восстановленный"), 
+       col=c("blue", "red"), lty=c(1,2))
+
+cat("Корни характеристического полинома:\n")
+print(roots(l))
+
+plot(l)
+```
+
+```{r}
+r1 <- roots(l)[1]
+m <- Mod(r1)
+angle <- Arg(r1)
+basis <- cbind(
+  exp(N * log(m)) * cos(N*angle),
+  exp(N * log(m)) * sin(N*angle),
+  N * exp(N * log(m)) * cos(N*angle),
+  N * exp(N * log(m)) * sin(N*angle),
+  N^2 * exp(N * log(m)) * cos(N*angle),
+  N^2 * exp(N * log(m)) * sin(N*angle)
+)
+
+lm_obj <- lm(series2 ~ basis-1)
+print(lm_obj)
+summary(lm_obj)
+matplot(N, cbind(series2, basis %*% coef(lm_obj)), type = "b", col = 1:2)
+```
+
+
+
+**$\sin(2\pi x / 3) + \cos(2\pi x / 7)$**
+
+```{r}
+series3 <- sin(2 * pi * N / 3) + cos(2 * pi * N / 7)
+plot(series3, type = "b")
+
+
+estimate_lrr(series3, 4)
+```
+
+
+```{r}
+s <- ssa(series3, L = 5, svd.method = "svd")
+
+l <- lrr(s, groups = list(1:4))
+
+cat("Линейная рекуррентная формула:\n")
+cat("x_{n+4} =", l[4], "* x_{n+3}", l[3], "* x_{n+2} + ", l[2], "* x_{n+1} ", l[1], "* x_{n}\n")
+
+p <- length(l)
+reconstructed <- numeric(length(N))
+
+reconstructed[1:p] <- series3[1:p]
+
+for (n in (p+1):length(N)) {
+  reconstructed[n] <- sum(l * reconstructed[(n-p):(n-1)])
+}
+
+plot(N, series3, type="l", col="blue", lwd=2, main="Сравнение рядов")
+lines(N, reconstructed, col="red", lwd=3, lty=4)
+legend("topleft", legend=c("Оригинал", "Восстановленный"), 
+       col=c("blue", "red"), lty=c(1,2))
+
+cat("Корни характеристического полинома:\n")
+print(roots(l))
+
+plot(l)
+```
+
+```{r}
+r1 <- roots(l)[1]
+r3 <- roots(l)[3]
+m <- Mod(r1)
+m3 <- Mod(r3)
+angle <- Arg(r1)
+angle3 <- Arg(r3)
+basis <- cbind(
+  exp(N * log(m)) * cos(N*angle),
+  exp(N * log(m)) * sin(N*angle),
+  exp(N * log(m3)) * cos(N*angle3),
+  exp(N * log(m3)) * sin(N*angle3)
+)
+
+lm_obj <- lm(series3 ~ basis-1)
+print(lm_obj)
+summary(lm_obj)
+matplot(N, cbind(series3, basis %*% coef(lm_obj)), type = "b", col = 1:2)
+```
+
+
+
+**$\exp(-\frac{x}{10}) + \exp(\frac{x}{15})$**
+
+```{r}
+series4 <- exp(-N/10) + exp(N/15)
+plot(series4)
+
+estimate_lrr(series4, 2)
+```
+
+
+```{r}
+s <- ssa(series4, L = 3, svd.method = "svd")
+
+l <- lrr(s, groups = list(1:2))
+
+cat("Линейная рекуррентная формула:\n")
+cat("x_{n+2} =",  l[2], "* x_{n+1} ", l[1], "* x_{n}\n")
+
+p <- length(l)
+reconstructed <- numeric(length(N))
+
+reconstructed[1:p] <- series4[1:p]
+
+for (n in (p+1):length(N)) {
+  reconstructed[n] <- sum(l * reconstructed[(n-p):(n-1)])
+}
+
+plot(N, series4, type="l", col="blue", lwd=2, main="Сравнение рядов")
+lines(N, reconstructed, col="red", lwd=3, lty=4)
+legend("topleft", legend=c("Оригинал", "Восстановленный"), 
+       col=c("blue", "red"), lty=c(1,2))
+
+cat("Корни характеристического полинома:\n")
+print(roots(l))
+
+plot(l)
+```
+
+
+
+
+
+```{r}
+basis <- cbind(
+  exp(N * log(roots(l)[1])),
+  exp(N * log(roots(l)[2])) 
+)
+
+lm_obj <- lm(series4 ~ basis-1)
+print(lm_obj)
+summary(lm_obj)
+matplot(N, cbind(series4, basis %*% coef(lm_obj)), type = "b", col = 1:2)
+```
+
+
+
+### Добавление шума к модельным данным 
+
+**$x\sin(2\pi x / 24)$ + белый шум**
+
+```{r}
+series1_noise <- series1 + rnorm(200, mean = 0, sd = 10)
+
+plot(N, series1_noise, type="l")
+
+s <- ssa(series1_noise)
+
+pe <- parestimate(s, groups = list(1:4), 
+                  method = "esprit")
+print(pe)
+plot(pe)
+
+cat("Оценка корней характеристического полинома:\n")
+print(pe$roots)
+
+r1 <- pe$roots[1]
+r3 <- pe$roots[3]
+m <- Mod(r1)
+m3 <- Mod(r3)
+angle <- Arg(r1)
+angle3 <- Arg(r3)
+basis <- cbind(
+  exp(N * log(m)) * cos(N*angle),
+  exp(N * log(m)) * sin(N*angle),
+  exp(N * log(m3)) * cos(N*angle3),
+  exp(N * log(m3)) * sin(N*angle3)
+)
+
+lm_obj <- lm(series1_noise ~ basis-1)
+print(lm_obj)
+summary(lm_obj)
+matplot(N, cbind(series1_noise, basis %*% coef(lm_obj)), type = "l", lwd = 1.5, col = 1:2)
+```
+
+
+#### Cadzow
+
+```{r}
+cadzowest <- cadzow(s, 4)
+scad <- ssa(cadzowest)
+
+pe <- parestimate(scad, groups = list(1:4), 
+                  method = "esprit")
+print(pe)
+plot(pe)
+
+cat("Оценка корней характеристического полинома:\n")
+print(pe$roots)
+
+r1 <- pe$roots[1]
+r3 <- pe$roots[3]
+m <- Mod(r1)
+m3 <- Mod(r3)
+angle <- Arg(r1)
+angle3 <- Arg(r3)
+basis <- cbind(
+  exp(N * log(m)) * cos(N*angle),
+  exp(N * log(m)) * sin(N*angle),
+  exp(N * log(m3)) * cos(N*angle3),
+  exp(N * log(m3)) * sin(N*angle3)
+)
+
+lm_obj <- lm(cadzowest ~ basis-1)
+print(lm_obj)
+summary(lm_obj)
+matplot(N, cbind(cadzowest, basis %*% coef(lm_obj)), type = "l", lwd = 1.5, col = 1:2)
+
+df_cadzow <- data.frame(
+  N = N,
+  Original = series1,
+  Noisy = series1_noise,
+  Cadzow = cadzowest
+)
+
+ggplot(df_cadzow, aes(x = N)) +
+  geom_line(aes(y = Noisy, color = "Исходный ряд + шум"), alpha = 0.5) +
+  geom_line(aes(y = Cadzow, color = "Cadzow"), size = 1) +
+  geom_line(aes(y = Original, color = "Исходный ряд"), size = 1) +
+  scale_color_manual(values = c("Исходный ряд + шум" = "red", 
+                              "Cadzow" = "darkgreen", 
+                              "Исходный ряд" = "blue")) +
+  ggtitle("Сравнение") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+
+**$\sin(2\pi x / 3) + \cos(2\pi x / 7)$ + белый шум**
+
+```{r}
+series3_noise <- series3 + rnorm(200, mean = 0, sd = 0.5)
+
+plot(N, series3_noise, type="l")
+
+s <- ssa(series3_noise)
+
+pe <- parestimate(s, groups = list(1:4), 
+                  method = "esprit")
+print(pe)
+plot(pe)
+
+cat("Оценка корней характеристического полинома:\n")
+print(pe$roots)
+
+r1 <- pe$roots[1]
+r3 <- pe$roots[3]
+m <- Mod(r1)
+m3 <- Mod(r3)
+angle <- Arg(r1)
+angle3 <- Arg(r3)
+basis <- cbind(
+  exp(N * log(m)) * cos(N*angle),
+  exp(N * log(m)) * sin(N*angle),
+  exp(N * log(m3)) * cos(N*angle3),
+  exp(N * log(m3)) * sin(N*angle3)
+)
+
+lm_obj <- lm(series3_noise ~ basis-1)
+print(lm_obj)
+summary(lm_obj)
+matplot(N, cbind(series3_noise, basis %*% coef(lm_obj)), type = "l", lwd = 1.5, col = 1:2)
+```
+
+
+#### Cadzow
+
+```{r}
+cadzowest <- cadzow(s, 4)
+scad <- ssa(cadzowest)
+
+pe <- parestimate(scad, groups = list(1:4), 
+                  method = "esprit")
+print(pe)
+plot(pe)
+
+cat("Оценка корней характеристического полинома:\n")
+print(pe$roots)
+
+r1 <- pe$roots[1]
+r3 <- pe$roots[3]
+m <- Mod(r1)
+m3 <- Mod(r3)
+angle <- Arg(r1)
+angle3 <- Arg(r3)
+basis <- cbind(
+  exp(N * log(m)) * cos(N*angle),
+  exp(N * log(m)) * sin(N*angle),
+  exp(N * log(m3)) * cos(N*angle3),
+  exp(N * log(m3)) * sin(N*angle3)
+)
+
+lm_obj <- lm(cadzowest ~ basis-1)
+print(lm_obj)
+summary(lm_obj)
+```
+
+
+```{r chunk_name_cadzow, fig.width=14, fig.height=8}
+matplot(N, cbind(cadzowest, basis %*% coef(lm_obj)), type = "l", lwd = 1.5, col = 1:2)
+
+df_cadzow <- data.frame(
+  N = N,
+  Original = series3,
+  Noisy = series3_noise,
+  Cadzow = cadzowest
+)
+
+ggplot(df_cadzow, aes(x = N)) +
+  geom_line(aes(y = Noisy, color = "Исходный ряд + шум"), alpha = 0.5) +
+  geom_line(aes(y = Cadzow, color = "Cadzow"), size = 1) +
+  geom_line(aes(y = Original, color = "Исходный ряд"), size = 1) +
+  scale_color_manual(values = c("Исходный ряд + шум" = "red", 
+                              "Cadzow" = "darkgreen", 
+                              "Исходный ряд" = "blue")) +
+  ggtitle("Сравнение") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+
+## iossa на ряде без слабой разделимости
+
+```{r  chunk_name_iossa, fig.width=14, fig.height=8}
+T <- 100
+tseries <- 5 + (1:T) * 0.08 + exp((1:T)*0.03)
+plot(tseries, type = "l")
+tss <- ssa(tseries)
+plot(tss)
+plot(tss, type = "vectors")
+iss <- iossa(tss, list(1, 2, 3), maxiter = 500)
+plot(reconstruct(tss, groups = list(1, 2:3)))
+plot(reconstruct(iss, groups = list(1:2, 3)))
+plot(iss, type = "vectors")
+```
+
+## eossa
+
+#### 5 + 0.08x + exp(0.03x)
+
+**distance**
+
+```{r}
+eoss_dist <- eossa_new(tss, 1:3, clust_type = "distance" )
+
+plot(reconstruct(eoss_dist, eoss_dist$iossa.groups))
+plot(eoss_dist, type = "vectors")
+```
+
+**hierarchial**
+
+```{r}
+eoss_hier <- eossa_new(tss, 1:3, clust_type = "hierarchial")
+
+plot(reconstruct(eoss_hier, eoss_hier$iossa.groups))
+plot(eoss_hier, type = "vectors")
+```
+
+####  2x + 10 +  exp(0.05x) * cos(2 * pi * 1/20 * x)
+
+```{r}
+N <- 100
+t <- 1:N
+
+a <- 2
+b <- 10
+alpha <- 0.05
+omega <- 1/20
+
+
+series <- (a * t + b) +  exp(alpha * t) * cos(2 * pi * omega * t)
+plot(series, type="l")
+
+tss <- ssa(series)
+plot(tss, type = "vectors")
+
+```
+
+**distance**
+
+```{r}
+eoss_dist <- eossa_new(tss, 1:4, clust_type = "distance" )
+
+plot(reconstruct(eoss_dist, eoss_dist$iossa.groups))
+plot(eoss_dist, type = "vectors")
+```
+
+**hierarchial**
+
+```{r}
+eoss_hier <- eossa_new(tss, 1:4, clust_type = "hierarchial")
+
+plot(reconstruct(eoss_hier, eoss_hier$iossa.groups))
+plot(eoss_hier, type = "vectors")
+```
+
+
+
+## Разложение временного ряда
+
+## Разложение SSA + улучшение разделимости с помощью EOSSA
+
+```{r}
+L <- length(series_ts) %/% 3
+ssa_result <- ssa(series_ts, L = L)
+
+eoss_dist <- eossa_new(ssa_result, list(c(1, 4, 7:13, 20:22), c(2:3, 5:6, 14:19, 26:27, 35:36)), clust_type = "distance")
+print(eoss_dist$iossa.groups)
+
+plot(eoss_dist, type = "vectors", idx = 1:40, main = "Собственные векторы")
+plot(eoss_dist, type = "paired", idx = 1:40, plot.contrib = FALSE)
+plot(eoss_dist, type = "series", groups = 1:40, main = "Восстановленные ряды")
+
+r <- reconstruct(eoss_dist, 
+                      groups = list(Trend = c(1:12),
+                                    Seasonality = c(13:22, 26, 27, 35, 36)))
+
+#r <- reconstruct(eoss_dist, eoss_dist$iossa.groups)
+plot(r, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+
+plot(r, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot")
+```
+
+**Проверка остатка**
+
+```{r}
+acf(attr(r, "residuals"))
+```
+
+
+```{r}
+spec.pgram(attr(r, "residuals"), log='no')
+```
+
+
+
+### Метод разложения Classical seasonal decomposition
+
+```{r}
+dec_series_ts <- decompose(series_ts, type = "multiplicative")
+plot(dec_series_ts)
+
+plot(series_ts, col = "blue", main = "Тренд decompose на фоне исходного ряда")
+lines(dec_series_ts$trend, col = "red", lwd = 2)
+legend("topleft", legend = c("Исходный ряд", "Тренд decompose"), 
+       col = c("blue", "red"), lty = 1, lwd = c(1, 2))
+```
+
+**Проверка остатка**
+
+```{r}
+residuals <- na.omit(dec_series_ts$random)
+
+acf(residuals)
+spec.pgram(residuals, log = "no")
+```
+
+### Метод разложения STL
+
+```{r}
+stl_decomposition <- stl(series_ts, 
+                         s.window = 13, s.degree = 1, 
+                         t.window = 25, t.degree = 1, 
+                         l.window = 13, l.degree = 1,
+                         robust = TRUE) 
+
+plot(stl_decomposition)
+
+plot(series_ts, col = "blue", main = "Тренд STL на фоне исходного ряда")
+lines(stl_decomposition$time.series[,"trend"], col = "red", lwd = 2)
+legend("topleft", legend = c("Исходный ряд", "Тренд STL"), 
+       col = c("blue", "red"), lty = 1, lwd = c(1, 2))
+```
+
+
+```{r}
+remainder <- stl_decomposition$time.series[,"remainder"]
+
+acf(remainder)
+spec.pgram(remainder, log = "no")
+```
+
+
+#### Сравнение выделенных трендов
+
+```{r}
+ssa_trend <- r$Trend
+classic_trend <- dec_series_ts$trend
+stl_trend <- stl_decomposition$time.series[,"trend"]
+
+df <- data.frame(
+  date = dates,
+  Original = as.numeric(series_ts),
+  SSA_Trend = as.numeric(ssa_trend),
+  Classical_Trend = as.numeric(classic_trend),
+  STL_Trend = as.numeric(stl_trend)
+)
+
+ggplot(df, aes(x = date)) +
+  geom_line(aes(y = Original, color = "Исходный ряд"), size = 0.3) +
+  geom_line(aes(y = SSA_Trend, color = "Тренд SSA"), size = 0.8) +
+  geom_line(aes(y = Classical_Trend, color = "Тренд decompose"), size = 0.8) +
+  geom_line(aes(y = STL_Trend, color = "Тренд STL"), size = 0.8) +
+  scale_color_manual(values = c(
+   "Исходный ряд" = "#4040bf",
+    "Тренд SSA" = "blue",
+    "Тренд decompose" = "red",
+    "Тренд STL" = "#8bd82d"
+  )) +
+  labs(title = "Временной ряд и его тренд, выделенный разными способами",
+  y = "Значение") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+
+## Прогнозирование
+
+#### Прогноз сигнала 
+
+```{r}
+shortened_ts <- series_ts[1:(length(series_ts) - 24)]
+L_sh <- length(shortened_ts) %/% 3
+
+ssa_result_sh <- ssa(shortened_ts, L = L_sh)
+
+plot(ssa_result_sh, type = "paired", idx = 1:40, plot.contrib = FALSE)
+plot(ssa_result_sh, type = "series", groups = 1:40, main = "Восстановленные ряды")
+plot(wcor(ssa_result_sh, groups = 1:40),scales = list(at = c(10, 20, 30, 40)))
+
+groups_sh <- grouping.auto(ssa_result_sh, base = "series",  groups = 1:40,
+                   freq.bins = list(trend = 0.03),
+                   threshold = 0.8)
+
+print(groups_sh$trend)
+plot(groups_sh, order = TRUE, type = "b")
+
+r <- reconstruct(ssa_result_sh, groups = list(Trend = c(1, 4, 7:13, 20:23),
+                                               Seasonality = c(2, 3, 5, 6, 14:19, 24:27)))
+plot(r, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+
+vforecasted_SSA <- vforecast(ssa_result_sh, groups = list(c(1:27)), len = 24)
+rforecasted_SSA <- rforecast(ssa_result_sh, groups = list(c(1:27)), len = 24)
+
+signal_sh <- r$Trend + r$Seasonality
+signal_full <- c(signal_sh, rep(NA, length(series_ts) - length(signal_sh)))
+
+padded <- rep(NA, length(shortened_ts))
+matplot((1:length(series_ts))[-1:-850], cbind(signal_full, c(padded, vforecasted_SSA), c(padded, rforecasted_SSA))[-1:-850, ], type="l", col = c("black", "red", "blue"), pch = 0, lty=1)
+```
+
+
+```{r}
+actual_values <- as.numeric(series_ts[925:948])
+actual_time <- 925:948
+
+vforecast_values <- as.numeric(vforecasted_SSA)
+rforecast_values <- as.numeric(rforecasted_SSA)
+
+train_values <- as.numeric(series_ts[1:924])
+train_time <- 1:924
+
+plot_data <- data.frame(
+  time = c(train_time, actual_time),
+  value = c(train_values, actual_values),
+  vforecast = c(rep(NA, 924), vforecast_values),
+  rforecast = c(rep(NA, 924), rforecast_values)
+)
+
+filtered_data <- subset(plot_data, time >= 850)
+
+ggplot(filtered_data, aes(x = time)) +
+  geom_line(aes(y = value, color = "Исходный ряд"), linewidth = 0.4) +
+  geom_line(aes(y = vforecast, color = "V-прогноз"), linewidth = 1) +
+  geom_line(aes(y = rforecast, color = "R-прогноз"), linewidth = 0.7) +
+  geom_vline(xintercept = 924.5, linetype = "dotted", color = "gray50") +
+  labs(title = "Прогнозы сигнала SSA",
+       x = "Время",
+       y = "Количество проданных машин") +
+  scale_color_manual(values = c("Исходный ряд" = "#4040bf",
+                               "V-прогноз" = "blue",
+                               "R-прогноз" = "red")) +
+  theme_minimal() +
+  theme(legend.position = "top",
+        plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5)) 
+```
+
+
+
+
+#### Прогноз тренда
+
+```{r}
+vforecasted <- vforecast(ssa_result_sh, groups = list(c(1, 4, 7:13, 20:23)), len = 24)
+rforecasted <- rforecast(ssa_result_sh, groups = list(c(1, 4, 7:13, 20:23)), len = 24)
+
+trend_sh <- r$Trend
+trend_full <- c(trend_sh, rep(NA, length(series_ts) - length(trend_sh)))
+
+padded <- rep(NA, length(shortened_ts))
+
+matplot((1:length(series_ts))[-1:-850],cbind(trend_full, c(padded, vforecasted), c(padded, rforecasted))[-1:-850, ],  type="l", col = c("black", "red", "blue"), pch = 0, lty=1)
+```
+
+#### Прогноз сезонности 
+
+```{r}
+vforecasted <- vforecast(ssa_result_sh, groups = list(c(2, 3, 5, 6, 14:19, 24:27)), len = 24)
+rforecasted <- rforecast(ssa_result_sh, groups = list(c(2, 3, 5, 6, 14:19, 24:27)), len = 24)
+
+seasonality_sh <- r$Seasonality 
+seasonality_full <- c(seasonality_sh, rep(NA, length(series_ts) - length(seasonality_sh)))
+
+padded <- rep(NA, length(shortened_ts))
+matplot((1:length(series_ts))[-1:-850], cbind(seasonality_full, c(padded, vforecasted), c(padded, rforecasted))[-1:-850, ], type="l", col = c("black", "red", "blue"), pch = 0, lty=1)
+```
+
+
+
+
+### Выделение сигнала иным способом 
+
+**Выделение тренда**
+
+```{r}
+shortened_ts <- ts(shortened_ts)
+time_index <- 1:length(shortened_ts)
+linear_model <- lm(shortened_ts ~ time_index)
+trend <- predict(linear_model)
+
+loess_span <- 0.25  
+loess_model <- loess(shortened_ts ~ time_index, span = loess_span, degree = 1)
+loess_trend <- predict(loess_model)
+
+df <- data.frame(
+  time = time_index,
+  original = as.numeric(shortened_ts),
+  linear_trend = trend,
+  loess_trend = loess_trend
+)
+
+ggplot(df, aes(x = time)) +
+  geom_line(aes(y = original, color = "Исходный ряд"), linewidth = 0.3) +
+  geom_line(aes(y = linear_trend, color = "Линейный тренд"), linewidth = 1) +
+  geom_line(aes(y = loess_trend, color = "LOESS тренд"), linewidth = 1) +
+  labs(title = "Сравнение методов выделения тренда",
+       subtitle = "Линейная регрессия vs LOESS сглаживание",
+       x = "Время",
+       y = "Количество проданных машин") +
+  scale_color_manual(values = c("Исходный ряд" = "blue",
+                               "Линейный тренд" = "red",
+                               "LOESS тренд" = "darkgreen")) +
+  theme_minimal() +
+  theme(legend.position = "top",
+        plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5))
+```
+
+```{r}
+ssa_result_loess <- ssa(loess_trend, L = 50)
+
+plot(ssa_result_loess, type = "paired", idx = 1:10, plot.contrib = FALSE)
+plot(ssa_result_loess, type = "series", groups = 1:10, main = "Восстановленные  ряды")
+plot(wcor(ssa_result_loess, groups = 1:10))
+
+r_loess <- reconstruct(ssa_result_loess, 
+                      groups = list(Trend = 1:2))
+
+plot(time_index, shortened_ts, main = "LOESS тренд", col ="blue", type ='l')
+lines(time_index, r_loess$Trend, col = "red", lwd = 2)
+```
+
+**Выделение сезонности**
+
+```{r}
+rem_ts <- shortened_ts - loess_trend
+
+ssa_result_rem <- ssa(rem_ts, L = L_sh)
+
+plot(ssa_result_rem, type = "paired", idx = 1:40, plot.contrib = FALSE)
+plot(ssa_result_rem, type = "series", groups = 1:40, main = "Восстановленные ряды")
+plot(wcor(ssa_result_rem, groups = 1:40),scales = list(at = c(10, 20, 30, 40)))
+```
+
+```{r}
+r_rem_ts <- reconstruct(ssa_result_rem, 
+                      groups = list(Seasonality = c(1:4, 11:16, 21:24)))
+plot(r_rem_ts, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot", auto.key = list(columns = 2))
+```
+
+#### Прогноз тренда  
+
+```{r}
+vforecasted_trend <- vforecast(ssa_result_loess, groups = list(c(1, 2)), len = 24)
+rforecasted_trend <- rforecast(ssa_result_loess, groups = list(c(1, 2)), len = 24)
+
+trend_sh <- r_loess$Trend
+trend_full <- c(trend_sh, rep(NA, length(series_ts) - length(trend_sh)))
+
+padded <- rep(NA, length(shortened_ts))
+
+matplot((1:length(series_ts))[-1:-850],cbind(trend_full, c(padded, vforecasted_trend), c(padded, rforecasted_trend))[-1:-850, ],  type="l", col = c("black", "red", "blue"), pch = 0, lty=1)
+```
+
+```{r}
+actual_values <- as.numeric(series_ts[925:948])
+actual_time <- 925:948
+
+vforecast_values <- as.numeric(vforecasted_trend)
+rforecast_values <- as.numeric(rforecasted_trend)
+
+train_values <- as.numeric(series_ts[1:924])
+train_time <- 1:924
+
+plot_data <- data.frame(
+  time = c(train_time, actual_time),
+  value = c(train_values, actual_values),
+  vforecast = c(rep(NA, 924), vforecast_values),
+  rforecast = c(rep(NA, 924), rforecast_values)
+)
+
+filtered_data <- subset(plot_data, time >= 850)
+
+ggplot(filtered_data, aes(x = time)) +
+  geom_line(aes(y = value, color = "Исходный ряд"), linewidth = 0.8) +
+  geom_line(aes(y = vforecast, color = "V-прогноз"), linewidth = 1.1) +
+  geom_line(aes(y = rforecast, color = "R-прогноз"), linewidth = 1.1, linetype = "dashed") +
+  geom_vline(xintercept = 924.5, linetype = "dotted", color = "gray50") +
+  labs(title = "Прогнозы тренда",
+       x = "Время",
+       y = "Количество проданных машин") +
+  scale_color_manual(values = c("Исходный ряд" = "#4040bf",
+                               "V-прогноз" = "blue",
+                               "R-прогноз" = "red")) +
+  theme_minimal() +
+  theme(legend.position = "top",
+        plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5)) 
+```
+
+
+#### Прогноз сезонности 
+
+```{r}
+vforecasted_seasonality <- vforecast(ssa_result_rem, groups = list(c(1:4, 11:16, 21:24)), len = 24)
+rforecasted_seasonality <- rforecast(ssa_result_rem, groups = list(c(1:4, 11:16, 21:24)), len = 24)
+
+seasonality_sh <- r_rem_ts$Seasonality 
+seasonality_full <- c(seasonality_sh, rep(NA, length(series_ts) - length(seasonality_sh)))
+
+padded <- rep(NA, length(shortened_ts))
+matplot((1:length(series_ts))[-1:-850], cbind(seasonality_full, c(padded, vforecasted_seasonality), c(padded, rforecasted_seasonality))[-1:-850, ], type="l", col = c("black", "red", "blue"), pch = 0, lty=1)
+```
+
+
+
+#### Прогноз сигнала 
+
+```{r}
+actual_values <- as.numeric(series_ts[925:948])
+actual_time <- 925:948
+
+vforecast_trend_and_seasonality <- as.numeric(vforecasted_seasonality+vforecasted_trend)
+rforecast_trend_and_seasonality <- as.numeric(rforecasted_seasonality+rforecasted_trend)
+
+train_values <- as.numeric(series_ts[1:924])
+train_time <- 1:924
+
+plot_data <- data.frame(
+  time = c(train_time, actual_time),
+  value = c(train_values, actual_values),
+  vforecast = c(rep(NA, 924), vforecast_trend_and_seasonality),
+  rforecast = c(rep(NA, 924), rforecast_trend_and_seasonality)
+)
+
+filtered_data <- subset(plot_data, time >= 850)
+
+ggplot(filtered_data, aes(x = time)) +
+  geom_line(aes(y = value, color = "Исходный ряд"), linewidth = 0.4) +
+  geom_line(aes(y = vforecast, color = "V-прогноз"), linewidth = 1) +
+  geom_line(aes(y = rforecast, color = "R-прогноз"), linewidth = 0.7) +
+  geom_vline(xintercept = 924.5, linetype = "dotted", color = "gray50") +
+  labs(title = "Прогнозы сигнала",
+       x = "Время",
+       y = "Количество проданных машин") +
+  scale_color_manual(values = c("Исходный ряд" = "#4040bf",
+                               "V-прогноз" = "blue",
+                               "R-прогноз" = "red")) +
+  theme_minimal() +
+  theme(legend.position = "top",
+        plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5)) 
+```
+
+
+
+
+## Доверительные и предсказательные интервалы прогноза по SSA 
+
+#### Доверительные интервалы
+
+**R-прогноз**
+
+```{r}
+conf_rf_trend <- forecast(ssa_result_loess, groups = list(1:2), method = "recurrent",
+                interval = "confidence",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+
+conf_rf_seasonality <- forecast(ssa_result_rem, groups = list(c(1:4, 11:16, 21:24)), method = "recurrent", interval = "confidence",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+
+conf_rf_signal <- forecast(ssa_result_sh, groups = list(c(1:27)), method = "recurrent", interval = "confidence",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+```
+
+
+```{r chunk_name_int_1, fig.width=14, fig.height=8}
+full_series_data <- data.frame(
+  time = 1:length(series_ts),
+  value = series_ts
+)
+
+n_points_to_show <- 40
+start_time <- length(shortened_ts) - n_points_to_show
+
+time_points <- (length(shortened_ts)+1):(length(shortened_ts)+24)
+
+conf_rf <- data.frame(
+  time = time_points,
+  ssa = conf_rf_signal$mean,
+  lower_ssa = conf_rf_signal$lower, 
+  upper_ssa = conf_rf_signal$upper, 
+  mean = as.vector(conf_rf_trend$mean) + as.vector(conf_rf_seasonality$mean),
+  lower = as.vector(conf_rf_trend$lower) + as.vector(conf_rf_seasonality$lower),
+  upper = as.vector(conf_rf_trend$upper) + as.vector(conf_rf_seasonality$upper)
+)
+
+plot_conf_rf_1 <- ggplot() +
+  geom_line(data = full_series_data, 
+            aes(x = time, y = value), 
+            color = "black", size = 0.8, alpha = 0.7) +
+    geom_ribbon(data = conf_rf, 
+              aes(x = time, ymin = lower, ymax = upper), 
+              fill = "pink", alpha = 0.7) +
+  geom_line(data = conf_rf, 
+            aes(x = time, y = mean), 
+            color = "blue", size = 0.5) +
+  geom_vline(xintercept = length(shortened_ts) + 1, 
+             linetype = "dashed", color = "red") +
+  coord_cartesian(xlim = c(start_time, max(plot_data$time))) +
+  labs(title = "R-прогноз сигнала с доверительным интервалом (тренд + периодика)",
+       x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+plot_conf_rf_2 <- ggplot() +
+  geom_line(data = full_series_data, 
+            aes(x = time, y = value), 
+            color = "black", size = 0.8, alpha = 0.7) +
+    geom_ribbon(data = conf_rf, 
+              aes(x = time, ymin = lower_ssa, ymax = upper_ssa), 
+              fill = "pink", alpha = 0.7) +
+  geom_line(data = conf_rf, 
+            aes(x = time, y = ssa), 
+            color = "blue", size = 0.5) +
+  geom_vline(xintercept = length(shortened_ts) + 1, 
+             linetype = "dashed", color = "red") +
+  coord_cartesian(xlim = c(start_time, max(plot_data$time))) +
+  labs(title = "R-прогноз сигнала с доверительным интервалом SSA сигнал",
+       x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+
+plot_conf_rf_1
+
+plot_conf_rf_2
+```
+
+**Сравнение**
+
+```{r chunk_name_int_1_1, fig.width=14, fig.height=8}
+#grid.arrange(plot_conf_rf_1, plot_conf_rf_2, ncol = 2)  # Два графика в ряд
+grid.arrange(plot_conf_rf_1, plot_conf_rf_2, nrow = 2)  # Два графика в столбец
+```
+
+
+
+**V-прогноз**
+
+```{r}
+conf_vf_trend <- forecast(ssa_result_loess, groups = list(1:2), method = "vector",
+                interval = "confidence",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+
+conf_vf_seasonality <- forecast(ssa_result_rem, groups = list(c(1:4, 11:16, 21:24)), method = "vector", interval = "confidence",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+
+conf_vf_signal <- forecast(ssa_result_sh, groups = list(c(1:27)), method = "vector", interval = "confidence",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+```
+
+
+```{r chunk_name_int_2, fig.width=14, fig.height=8}
+conf_vf <- data.frame(
+  time = time_points,
+  ssa = conf_vf_signal$mean,
+  lower_ssa = conf_vf_signal$lower, 
+  upper_ssa = conf_vf_signal$upper, 
+  mean = as.vector(conf_vf_trend$mean) + as.vector(conf_vf_seasonality$mean),
+  lower = as.vector(conf_vf_trend$lower) + as.vector(conf_vf_seasonality$lower),
+  upper = as.vector(conf_vf_trend$upper) + as.vector(conf_vf_seasonality$upper)
+)
+
+plot_conf_vf_1 <- ggplot() +
+  geom_line(data = full_series_data, 
+            aes(x = time, y = value), 
+            color = "black", size = 0.8, alpha = 0.7) +
+    geom_ribbon(data = conf_vf, 
+              aes(x = time, ymin = lower, ymax = upper), 
+              fill = "pink", alpha = 0.7) +
+  geom_line(data = conf_vf, 
+            aes(x = time, y = mean), 
+            color = "blue", size = 0.5) +
+  geom_vline(xintercept = length(shortened_ts) + 1, 
+             linetype = "dashed", color = "red") +
+  coord_cartesian(xlim = c(start_time, max(plot_data$time))) +
+  labs(title = "V-прогноз сигнала с доверительным интервалом (тренд + периодика)",
+       x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+plot_conf_vf_2 <- ggplot() +
+  geom_line(data = full_series_data, 
+            aes(x = time, y = value), 
+            color = "black", size = 0.8, alpha = 0.7) +
+    geom_ribbon(data = conf_vf, 
+              aes(x = time, ymin = lower_ssa, ymax = upper_ssa), 
+              fill = "pink", alpha = 0.7) +
+  geom_line(data = conf_vf, 
+            aes(x = time, y = ssa), 
+            color = "blue", size = 0.5) +
+  geom_vline(xintercept = length(shortened_ts) + 1, 
+             linetype = "dashed", color = "red") +
+  coord_cartesian(xlim = c(start_time, max(plot_data$time))) +
+  labs(title = "V-прогноз сигнала с доверительным интервалом SSA сигнал",
+       x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+
+plot_conf_vf_1
+
+plot_conf_vf_2
+```
+
+**Сравнение**
+
+```{r chunk_name_int_2_1, fig.width=14, fig.height=8}
+#grid.arrange(plot_conf_vf_1, plot_conf_vf_2, ncol = 2)  # Два графика в ряд
+grid.arrange(plot_conf_vf_1, plot_conf_vf_2, nrow = 2)  # Два графика в столбец
+```
+
+
+
+#### Предсказательные интервалы
+
+**R-прогноз**
+
+```{r}
+pred_rf_trend <- forecast(ssa_result_loess, groups = list(1:2), method = "recurrent",
+                interval = "prediction",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+
+pred_rf_seasonality <- forecast(ssa_result_rem, groups = list(c(1:4, 11:16, 21:24)), method = "recurrent", interval = "prediction",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+
+pred_rf_signal <- forecast(ssa_result_sh, groups = list(c(1:27)), method = "recurrent", interval = "prediction",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+```
+
+
+```{r chunk_name_int_3, fig.width=14, fig.height=8}
+pred_rf <- data.frame(
+  time = time_points,
+  ssa = pred_rf_signal$mean,
+  lower_ssa = pred_rf_signal$lower, 
+  upper_ssa = pred_rf_signal$upper, 
+  mean = as.vector(pred_rf_trend$mean) + as.vector(pred_rf_seasonality$mean),
+  lower = as.vector(pred_rf_trend$lower) + as.vector(pred_rf_seasonality$lower),
+  upper = as.vector(pred_rf_trend$upper) + as.vector(pred_rf_seasonality$upper)
+)
+
+plot_pred_rf_1 <- ggplot() +
+  geom_line(data = full_series_data, 
+            aes(x = time, y = value), 
+            color = "black", size = 0.8, alpha = 0.7) +
+    geom_ribbon(data = pred_rf, 
+              aes(x = time, ymin = lower, ymax = upper), 
+              fill = "pink", alpha = 0.7) +
+  geom_line(data = pred_rf, 
+            aes(x = time, y = mean), 
+            color = "blue", size = 0.5) +
+  geom_vline(xintercept = length(shortened_ts) + 1, 
+             linetype = "dashed", color = "red") +
+  coord_cartesian(xlim = c(start_time, max(plot_data$time))) +
+  labs(title = "R-прогноз сигнала с предсказательным интервалом (тренд + периодика)",
+       x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+plot_pred_rf_2 <- ggplot() +
+  geom_line(data = full_series_data, 
+            aes(x = time, y = value), 
+            color = "black", size = 0.8, alpha = 0.7) +
+    geom_ribbon(data = pred_rf, 
+              aes(x = time, ymin = lower_ssa, ymax = upper_ssa), 
+              fill = "pink", alpha = 0.7) +
+  geom_line(data = pred_rf, 
+            aes(x = time, y = ssa), 
+            color = "blue", size = 0.5) +
+  geom_vline(xintercept = length(shortened_ts) + 1, 
+             linetype = "dashed", color = "red") +
+  coord_cartesian(xlim = c(start_time, max(plot_data$time))) +
+  labs(title = "R-прогноз сигнала с предсказательным интервалом SSA сигнал",
+       x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+
+plot_pred_rf_1
+
+plot_pred_rf_2
+```
+
+**Сравнение**
+
+```{r chunk_name_int_3_1, fig.width=14, fig.height=8}
+#grid.arrange(plot_pred_rf_1, plot_pred_rf_2, ncol = 2)  # Два графика в ряд
+grid.arrange(plot_pred_rf_1, plot_pred_rf_2, nrow = 2)  # Два графика в столбец
+```
+
+
+**V-прогноз**
+
+```{r}
+pred_vf_trend <- forecast(ssa_result_loess, groups = list(1:2), method = "vector",
+                interval = "prediction",  only.intervals = FALSE, len = 24, R = 500, level = 0.95)
+
+pred_vf_seasonality <- forecast(ssa_result_rem, groups = list(c(1:4, 11:16, 21:24)), method = "vector", interval = "prediction",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+
+pred_vf_signal <- forecast(ssa_result_sh, groups = list(c(1:27)), method = "vector", interval = "prediction",  only.intervals = FALSE, len = 24, R = 50, level = 0.95)
+```
+
+
+```{r chunk_name_int_4, fig.width=14, fig.height=8}
+pred_vf <- data.frame(
+  time = time_points,
+  ssa = pred_vf_signal$mean,
+  lower_ssa = pred_vf_signal$lower, 
+  upper_ssa = pred_vf_signal$upper, 
+  mean = as.vector(pred_vf_trend$mean) + as.vector(pred_vf_seasonality$mean),
+  lower = as.vector(pred_vf_trend$lower) + as.vector(pred_vf_seasonality$lower),
+  upper = as.vector(pred_vf_trend$upper) + as.vector(pred_vf_seasonality$upper)
+)
+
+plot_pred_vf_1 <- ggplot() +
+  geom_line(data = full_series_data, 
+            aes(x = time, y = value), 
+            color = "black", size = 0.8, alpha = 0.7) +
+    geom_ribbon(data = pred_vf, 
+              aes(x = time, ymin = lower, ymax = upper), 
+              fill = "pink", alpha = 0.7) +
+  geom_line(data = pred_vf, 
+            aes(x = time, y = mean), 
+            color = "blue", size = 0.5) +
+  geom_vline(xintercept = length(shortened_ts) + 1, 
+             linetype = "dashed", color = "red") +
+  coord_cartesian(xlim = c(start_time, max(plot_data$time))) +
+  labs(title = "R-прогноз сигнала с предсказательным интервалом (тренд + периодика)",
+       x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+plot_pred_vf_2 <- ggplot() +
+  geom_line(data = full_series_data, 
+            aes(x = time, y = value), 
+            color = "black", size = 0.8, alpha = 0.7) +
+    geom_ribbon(data = pred_vf, 
+              aes(x = time, ymin = lower_ssa, ymax = upper_ssa), 
+              fill = "pink", alpha = 0.7) +
+  geom_line(data = pred_vf, 
+            aes(x = time, y = ssa), 
+            color = "blue", size = 0.5) +
+  geom_vline(xintercept = length(shortened_ts) + 1, 
+             linetype = "dashed", color = "red") +
+  coord_cartesian(xlim = c(start_time, max(plot_data$time))) +
+  labs(title = "R-прогноз сигнала с предсказательным интервалом SSA сигнал",
+       x = "Время",
+       y = "Количество проданных машин") +
+  theme_minimal()
+
+
+plot_pred_vf_1
+
+plot_pred_vf_2
+```
+
+**Сравнение**
+
+```{r chunk_name_int_4_1, fig.width=14, fig.height=8}
+#grid.arrange(plot_conf_vf_1, plot_conf_vf_2, ncol = 2)  
+grid.arrange(plot_conf_vf_1, plot_conf_vf_2, nrow = 2)  
+```
+
+
+## Заполнение пропусков 
+
+```{r chunk_name_gap_1, fig.width=14, fig.height=8}
+series_with_gap <- series_ts
+series_with_gap[530:610] <- NA
+
+ssa_gap <- ssa(series_with_gap, L = 120)
+
+plot(ssa_gap, type = "paired", idx = 1:40, plot.contrib = FALSE)
+plot(ssa_gap, type = "series", groups = 1:40, main = "Восстановленные ряды")
+
+r_gap <- reconstruct(ssa_gap,
+                      groups = list(Signal = c(1, 4, 7, 8, 11)))
+
+plot(r_gap, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot", auto.key = list(columns = 2))
+
+g <- gapfill(ssa_gap, groups = list(c(1, 4, 7, 8, 11, 18:20)),  method = "sequential", base = "reconstructed")  
+ig <- igapfill(ssa_gap, groups = list(c(1, 4, 7, 8, 11)), base = "original", maxiter = 15)
+```
+
+
+```{r chunk_name_gap_2, fig.width=14, fig.height=8}
+df <- data.frame(
+  Time = 1:length(series_ts),
+  Original = series_ts,
+  WithGap = series_with_gap,
+  GapFill = g,
+  IGapFill = ig
+)
+
+ggplot(df, aes(x = Time)) +
+  geom_line(aes(y = Original, color = "Исходный ряд"), size = 0.5) +
+  geom_line(aes(y = GapFill, color = "GapFill"), linewidth = 0.5) +
+  geom_line(aes(y = IGapFill, color = "IGapFill"), linewidth = 0.5) +
+  geom_line(aes(y = WithGap, color = "Ряд с пропуском"), size = 0.5, linetype = "dashed") +
+  labs(title = "Сравнение методов заполнения пропусков (пропуск 530:610)",
+       y = "Количество проданных машин") +
+  theme_minimal() +
+  scale_color_manual(values = c("Исходный ряд" = "black", 
+                               "Ряд с пропуском" = "#8bd82d", 
+                               "GapFill" = "blue", 
+                               "IGapFill" = "red"))
+```
+
+
+#### Средеяя ошибка gapfill и igapfill
+
+```{r chunk_name_gap_3, fig.width=14, fig.height=8}
+n <- 432
+time <- 1:n
+trend <- 0.5 * time 
+noise <- rnorm(n, sd = 5)
+y <- trend + noise + 10 * sin(2 * pi * time / 12) #ранг равен 4 
+
+y_with_gap <- y
+y_with_gap[230:310] <- NA
+
+s <- ssa(y_with_gap, L = 48)
+
+g <- gapfill(s, groups = list(1:4),  method = "sequential", base = "reconstructed")  
+
+ig <- igapfill(s, groups = list(1:4), base = "original", maxiter = 150)
+
+df <- data.frame(
+  Time = time,
+  Original = y,
+  WithGap = y_with_gap,
+  GapFill = g,
+  IGapFill = ig
+)
+
+ggplot(df, aes(x = Time)) +
+  geom_line(aes(y = Original, color = "Исходный ряд"), size = 0.5) +
+  geom_line(aes(y = GapFill, color = "GapFill"), linewidth = 0.5) +
+  geom_line(aes(y = IGapFill, color = "IGapFill"), linewidth = 0.5) +
+  geom_line(aes(y = WithGap, color = "Ряд с пропуском"), size = 0.5, linetype = "dashed") +
+  labs(title = "Сравнение методов заполнения пропусков (пропуск 230:310)",
+       y = "Значение") +
+  theme_minimal() +
+  scale_color_manual(values = c("Исходный ряд" = "black", 
+                               "Ряд с пропуском" = "#8bd82d", 
+                               "GapFill" = "blue", 
+                               "IGapFill" = "red"))
+```
+
+```{r chunk_name_gap_4, fig.width=14, fig.height=8}
+n_sim <- 100  
+n <- 432   
+gap_start <- 230
+gap_end <- 310
+gap_length <- gap_end - gap_start + 1
+L <- 48       
+rank <- 4     
+
+mse_gapfill <- numeric(n_sim)
+mse_igapfill <- numeric(n_sim)
+
+time <- 1:n
+signal <- 0.5 * time + 10 * sin(2 * pi * time / 12)
+original_values <- signal[gap_start:gap_end]
+  
+for (i in 1:n_sim) {
+  noise <- rnorm(n, sd = 5)
+  y <- signal + noise 
+  
+  y_with_gap <- y
+  y_with_gap[gap_start:gap_end] <- NA
+  
+  s <- ssa(y_with_gap, L = L)
+  
+  g <- gapfill(s, groups = list(1:rank), method = "sequential", base = "reconstructed")
+  ig <- igapfill(s, groups = list(1:rank), base = "original", maxiter = 100)
+  
+  mse_gapfill[i] <- mean((g[gap_start:gap_end] - original_values)^2, na.rm = TRUE)
+  mse_igapfill[i] <- mean((ig[gap_start:gap_end] - original_values)^2, na.rm = TRUE)
+}
+
+results <- data.frame(
+  Method = rep(c("GapFill", "IGapFill"), each = n_sim),
+  MSE = c(mse_gapfill, mse_igapfill)
+)
+
+# cat("Средняя MSE после", n_sim, "симуляций:\n")
+# cat("GapFill:", mean(mse_gapfill), "\n")
+# cat("IGapFill:", mean(mse_igapfill), "\n")
+
+ggplot(results, aes(x = Method, y = MSE, fill = Method)) +
+  geom_boxplot() +
+  labs(title = "Сравнение методов заполнения пропусков (пропуск в середине)",
+       subtitle = paste(n_sim, "моделирований"),
+       y = "Средняя квадратичная ошибка (MSE)") +
+  theme_minimal()
+```
+
+```{r chunk_name_gap_5, fig.width=14, fig.height=8}
+gap_start <- 400  
+gap_length <- n - gap_start + 1
+
+mse_gapfill <- numeric(n_sim)
+mse_igapfill <- numeric(n_sim)
+
+time <- 1:n
+signal <- 0.5 * time + 10 * sin(2 * pi * time / 12)
+original_values <- signal[gap_start:n]
+  
+for (i in 1:n_sim) {
+  noise <- rnorm(n, sd = 5)
+  y <- noise + signal
+  y_with_gap <- y
+  y_with_gap[gap_start:n] <- NA
+
+  s <- ssa(y_with_gap, L = L)
+
+  g <- gapfill(s, groups = list(1:rank), method = "sequential", base = "reconstructed")
+  ig <- igapfill(s, groups = list(1:rank), base = "original", maxiter = 150)
+
+  mse_gapfill[i] <- mean((g[gap_start:n] - original_values)^2, na.rm = TRUE)
+  mse_igapfill[i] <- mean((ig[gap_start:n] - original_values)^2, na.rm = TRUE)
+}
+
+results <- data.frame(
+  Method = rep(c("GapFill", "IGapFill"), each = n_sim),
+  MSE = c(mse_gapfill, mse_igapfill)
+)
+
+ggplot(results, aes(x = Method, y = MSE, fill = Method)) +
+  geom_boxplot(alpha = 0.7) +
+  scale_y_log10() +  
+  labs(title = "Сравнение ошибок методов заполнения (пропуск в конце)",
+       subtitle = paste(n_sim, "моделирований"),
+       y = "Средняя квадратичная ошибка (MSE)") +
+  theme_minimal()
+```
+
+
+## ARIMA
+
+**ARIMA(2, 0, 6)**
+
+```{r}
+set.seed(123)
+
+arima_sim <- arima.sim(
+  model = list(ar = c(0.6, -0.3), ma = c(0.4, -0.2, 0.1, 0.05, -0.1, 0.02)), 
+  n = 1000,
+  n.start = 100)
+
+plot(arima_sim, 
+     main = "ARIMA(2, 0, 6)",
+     xlab = "Время",
+     ylab = "Значения",
+     col = "blue",
+     lwd = 1)
+
+Acf(arima_sim, main = "ACF для ARIMA(2,0,6)")
+Pacf(arima_sim, main = "PACF для ARIMA(2,0,6)")
+
+auto_model <- auto.arima(arima_sim, trace = TRUE, stepwise = FALSE)
+summary(auto_model)
+```
+
+**ARIMA(1, 0, 1)**
+
+```{r}
+arima_sim2 <- arima.sim(
+  model = list(ar = 0.6, ma = 0.3), 
+  n = 1000
+)
+
+plot(arima_sim2, 
+     main = "ARIMA(1, 0, 1)",
+     xlab = "Время",
+     ylab = "Значения",
+     col = "blue",
+     lwd = 1)
+
+Acf(arima_sim2, main = "ACF для ARIMA(1,0,1)")
+Pacf(arima_sim2, main = "PACF для ARIMA(1,0,1)")
+
+auto_model <- auto.arima(arima_sim2, trace = TRUE, stepwise = FALSE)
+summary(auto_model)
+```
+
+**ARIMA(4, 0, 0)**
+
+```{r}
+set.seed(5)
+
+arima_sim3 <- arima.sim(
+  model = list(ar = c(2.5, -2.95, 1.895, -0.4984)),
+  n = 1000  
+)
+
+plot(arima_sim3, 
+     main = "ARIMA(4, 0, 0)",
+     xlab = "Время",
+     ylab = "Значения",
+     col = "blue",
+     lwd = 1)
+
+Acf(arima_sim3, main = "ACF для ARIMA(4,0,0)")
+Pacf(arima_sim3, main = "PACF для ARIMA(4,0,0)")
+
+auto_model <- auto.arima(arima_sim3, trace = TRUE, stepwise = FALSE)
+summary(auto_model)
+
+```
+
+**ARIMA(0, 0, 3)**
+
+```{r}
+set.seed(42)
+
+arima_sim4 <- arima.sim(
+  model = list(ma = c(0.6, -0.4, 0.2)),
+  n = 1000
+)
+
+plot(arima_sim4, 
+     main = "ARIMA(0, 0, 3)",
+     xlab = "Время",
+     ylab = "Значения",
+     col = "blue",
+     lwd = 1)
+
+Acf(arima_sim4, main = "ACF для ARIMA(0,0,3)")
+Pacf(arima_sim4, main = "PACF для ARIMA(0,0,3)")
+
+auto_model <- auto.arima(arima_sim4, trace = TRUE, stepwise = FALSE)
+summary(auto_model)
+```
+
+
+### Определение модели авторегрессии для модельных данных
+
+```{r}
+ts2 <- read.table("ts2.txt", header = FALSE, skip = 1) 
+ts6 <- read.table("ts6.txt", header = FALSE, skip = 1) 
+```
+
+
+#### ts2
+
+```{r}
+time <- 1:length(ts2$V1)
+plot(time, ts2$V1, col ="blue", type ='l')
+```
+
+```{r}
+ts2_ts <- ts(ts2)
+
+Acf(ts2_ts)
+Pacf(ts2_ts)
+```
+
+```{r}
+auto_model <- auto.arima(ts2_ts, trace = TRUE, stepwise = FALSE)
+summary(auto_model)
+```
+
+```{r}
+frc <- forecast(auto_model)
+plot(frc, include = 20)
+```
+
+
+
+#### ts6
+
+
+```{r}
+time <- 1:length(ts6$V1)
+plot(time, ts6$V1, col ="blue", type ='l')
+```
+
+```{r}
+ts6_ts <- ts(ts6)
+
+Acf(ts6_ts)
+Pacf(ts6_ts)
+```
+
+```{r}
+auto_model <- auto.arima(ts6_ts, trace = TRUE, stepwise = FALSE)
+summary(auto_model)
+```
+
+```{r}
+frc <- forecast(auto_model)
+plot(frc, include = 20)
+```
+
+
+
+
+
+## Сравнение прогнозов реального ряда (SSA, ARIMA, ETS)
+
+**ARIMA**
+
+```{r}
+shortened_ts <- series_ts[1:(length(series_ts) - 24)]
+shortened_ts <- ts(shortened_ts, frequency = 12) 
+#plot(shortened_ts, type ='l')
+
+auto_model <- auto.arima(shortened_ts, trace = TRUE, lambda = lambda_gue,  stepwise = FALSE)
+summary(auto_model)
+
+frc <- forecast(auto_model, h = 24, level = c(95))
+plot(frc, include = 400)
+```
+
+
+```{r}
+plot(frc, main = "Прогноз SARIMA с предсказательным интервалом", 
+     xlab = "Время", ylab = "Значения", 
+     include = 50)
+
+lines(series_ts, col = "black", lwd = 1.2)
+```
+
+
+**SSA**
+
+**R-прогноз с предсказательным интервалом**
+
+```{r}
+grid.arrange(plot_conf_rf_1, plot_conf_rf_2, nrow = 2)  
+```
+
+**V-прогноз с предсказательным интервалом**
+
+```{r}
+grid.arrange(plot_conf_vf_1, plot_conf_vf_2, nrow = 2)  
+```
+
+
+**ETS**
+
+```{r}
+ets_model <- ets(shortened_ts)
+ets_forecast <- forecast(ets_model, h = 24, level = c(95))
+
+plot(ets_forecast, main = "Прогноз ETS с предсказательным интервалом", 
+     xlab = "Время", ylab = "Значения", 
+     include = 50)
+
+lines(series_ts, col = "black", lwd = 1.2)
+```
+```{r}
+print(ets_model)
+```
+
+
+#### Сравнение по точности
+
+```{r}
+real_ts <- tail(series_ts, 24)
+err_ssa_v_trend_and_seasonality <- (pred_vf$mean - real_ts)^2
+err_ssa_r_trend_and_seasonality  <- (pred_rf$mean - real_ts)^2
+
+err_ssa_v_signal <- (pred_vf$ssa - real_ts)^2
+err_ssa_r_signal <- (pred_rf$ssa - real_ts)^2
+
+err_sarima <- (frc$mean - real_ts)^2
+errors_ets <- (ets_forecast$mean - real_ts)^2
+
+rmse_sarima <- sqrt(mean(err_sarima))
+rmse_ssa_r_t_and_s <- sqrt(mean(err_ssa_r_trend_and_seasonality))
+rmse_ssa_v_t_and_s <- sqrt(mean(err_ssa_v_trend_and_seasonality))
+
+rmse_ssa_r_signal <- sqrt(mean(err_ssa_r_signal))
+rmse_ssa_v_signal <- sqrt(mean(err_ssa_v_signal))
+
+rmse_ets <- sqrt(mean(errors_ets))
+
+results <- data.frame(
+  Model = c("SARIMA", "SSA signal (V)", "SSA signal (R)", "SSA t&s (V)", "SSA t&s (R)", "ETS"),
+  RMSE = c(rmse_sarima, rmse_ssa_v_signal, rmse_ssa_r_signal, rmse_ssa_v_t_and_s, rmse_ssa_r_t_and_s, rmse_ets)
+)
+print(results)
+```
+
+Наименьшее RMSE у векторного прогноза сигнала SSA.
+
+## Разладка
+
+**Ряд с изменением среднего**
+
+```{r chunk_name_ch_1, fig.width=14, fig.height=8}
+N <- 200
+
+series1 <- c(0.05*(1:(N/2)) + sin(2*pi*(1:(N/2))/20),
+             2 + 0.05*((N/2+1):N) + sin(2*pi*((N/2+1):N)/20))
+plot(series1, type = "l", main = "Ряд с изменением среднего", ylab = "Value", xlab = "Time")
+
+hmat <- hmatr(series1, B = 40, T = 40, L = 20, neig = 4)
+plot(hmat, main = "Heterogeneity Matrix")
+
+#plot(hmat[,1], type = 'l') #базовый отрезок фиксирован не от одного, а от T до N
+#plot(hmat[cbind(41:150, 1:109)], type = 'l') # тестовый после базового
+
+fixed <- c(rep(NA, 40), hmat[,1])
+one_after_another <- c(rep(NA, 80), hmat[cbind(41:160, 1:120)])
+one_after_another <- one_after_another[1:length(fixed)]
+#matplot(1:N, cbind(fixed, one_after_another), type="l")
+par(mfrow = c(2, 1))
+
+plot(1:N, fixed, type = "l", 
+     main = "Базовый отрезок фиксирован")
+
+plot(1:N, one_after_another, type = "l", 
+     main = "Тестовый после базового")
+
+```
+
+**Ряд с изменением тренда**
+
+```{r chunk_name_ch_2, fig.width=14, fig.height=8}
+series3 <- c(0.1 * (1:(N/2)), 
+              -0.2 * (1:(N/2))+10)
+plot(series3, type = "l", main = "Ряд с изменением тренда", ylab = "Value", xlab = "Time")
+
+hmat <- hmatr(series3, B = 40, T = 40, L = 20, neig = 2)
+plot(hmat, main = "Heterogeneity Matrix")
+
+fixed <- c(rep(NA, 40), hmat[,1])
+one_after_another <- c(rep(NA, 40), hmat[cbind(41:160, 1:120)])
+one_after_another <- one_after_another[1:length(fixed)]
+#matplot(1:N, cbind(fixed, one_after_another), type="l")
+
+par(mfrow = c(2, 1))
+
+plot(1:N, fixed, type = "l", 
+     main = "Базовый отрезок фиксирован")
+
+plot(1:N, one_after_another, type = "l", 
+     main = "Тестовый после базового")
+
+```
+
+
+**Ряд с изменением частоты**
+
+```{r chunk_name_ch_3, fig.width=14, fig.height=8}
+t <- 1:N
+series4 <- c(sin(2*pi*t[1:(N/2)]/20), 2*sin(2*pi*t[(N/2+1):N]/10))
+plot(series4, type = "l", main = "Ряд с изменением частоты", ylab = "Value", xlab = "Time")
+
+hmat <- hmatr(series4, B = 40, T = 40, L = 20, neig = 2)
+plot(hmat, main = "Heterogeneity Matrix")
+
+fixed <- c(rep(NA, 40), hmat[,1])
+one_after_another <- c(rep(NA, 80), hmat[cbind(41:160, 1:120)])
+one_after_another <- one_after_another[1:length(fixed)]
+#matplot(1:N, cbind(fixed, one_after_another), type="l")
+
+par(mfrow = c(2, 1))
+
+plot(1:N, fixed, type = "l", 
+     main = "Базовый отрезок фиксирован")
+
+plot(1:N, one_after_another, type = "l", 
+     main = "Тестовый после базового")
+
+```
+
+**Ряд с изменением фазы**
+
+```{r chunk_name_ch_4, fig.width=14, fig.height=8}
+phase <- pi/2
+phase_shift <- -5*pi/6
+change_point <- N/2  
+
+series5 <- c(sin(2*pi*t[1:change_point]/20 + phase), 
+           sin(2*pi*t[(change_point+1):N]/20 + phase_shift))
+ 
+plot(series5, type = "l", main = "Ряд с изменением фазы", ylab = "Value", xlab = "Time")
+
+hmat <- hmatr(series5, B = 40, T = 40, L = 20, neig = 2)
+plot(hmat, main = "Heterogeneity Matrix")
+
+fixed <- c(rep(NA, 40), hmat[,1])
+one_after_another <- c(rep(NA, 80), hmat[cbind(41:160, 1:120)])
+one_after_another <- one_after_another[1:length(fixed)]
+#matplot(1:N, cbind(fixed, one_after_another), type="l")
+
+par(mfrow = c(2, 1))
+
+plot(1:N, fixed, type = "l", 
+     main = "Базовый отрезок фиксирован")
+
+plot(1:N, one_after_another, type = "l", 
+     main = "Тестовый после базового")
+
+```
+
+
+**Ряд с исчезновением тренда**
+
+```{r chunk_name_ch_5, fig.width=14, fig.height=8}
+N<-200
+change_point <- N / 2
+t <- 1:N
+series6 <- c(exp(-t[1:change_point] / 100) + sin(2 * pi * t[1:change_point] / 20),
+  sin(2 * pi * t[(change_point + 1):N] / 20))
+
+plot(series6, type = "l", main = "Ряд с исчезновением тренда", ylab = "Value", xlab = "Time")
+
+hmat <- hmatr(series6, B = 40, T = 40, L = 20, neig = 3)
+plot(hmat, main = "Heterogeneity Matrix")
+fixed <- c(rep(NA, 40), hmat[,1])
+one_after_another <- c(rep(NA, 80), hmat[cbind(41:160, 1:120)])
+one_after_another <- one_after_another[1:length(fixed)]
+#matplot(1:N, cbind(fixed, one_after_another), type="l")
+
+par(mfrow = c(2, 1))
+
+plot(1:N, fixed, type = "l", 
+     main = "Базовый отрезок фиксирован")
+plot(1:N, one_after_another, type = "l", 
+     main = "Тестовый после базового")
+```
+
+
+**Ряд с добавленной переодической компонентой**
+
+```{r chunk_name_ch_7, fig.width=14, fig.height=8}
+N<-200
+change_point <- N / 2
+t <- 1:N
+
+series7 <- c(  sin(2 * pi * t[(change_point + 1):N] / 20),
+ sin(2 * pi * t[(change_point + 1):N] / 10) + sin(2 * pi * t[1:change_point] / 20)) 
+
+plot(series7, type = "l", main = "Ряд с добавленной переодической компонентой", ylab = "Value", xlab = "Time")
+
+hmat <- hmatr(series7, B = 40, T = 40, L = 20, neig = 2)
+plot(hmat, main = "Heterogeneity Matrix")
+fixed <- c(rep(NA, 40), hmat[,1])
+one_after_another <- c(rep(NA, 80), hmat[cbind(41:160, 1:120)])
+one_after_another <- one_after_another[1:length(fixed)]
+#matplot(1:N, cbind(fixed, one_after_another), type="l")
+
+par(mfrow = c(2, 1))
+
+plot(1:N, fixed, type = "l", 
+     main = "Базовый отрезок фиксирован")
+plot(1:N, one_after_another, type = "l", 
+     main = "Тестовый после базового")
+```
+
+
+**Реальный ряд**
+
+```{r}
+plot(series_ts, type = "l", main = "Реальный временной ряд", ylab = "Value", xlab = "Time")
+```
+
+
+Попробуем найти разладку в тренде. По графику реального ряда можно предположить, что в начале 80х произошла разладка в тренде. Найдем ранг до разладки. 
+
+```{r}
+ssa_result_new <- ssa(series_ts[1:400], L = 400 %/% 3)
+plot(ssa_result_new, type = "series", groups = 1:40, main = "Восстановленные  векторы")
+plot(ssa_result_new, type = "paired", idx = 1:40, plot.contrib = FALSE)
+
+r <- reconstruct(ssa_result_new,
+                      groups = list(Trend = c(1, 6, 7, 10:12)))
+
+plot(r, add.residuals = TRUE, add.original = TRUE,
+     plot.method = "xyplot",
+     superpose = TRUE, auto.key = list(columns = 2))
+```
+Тренду соответствует 6 компонент, значит ранг равен 6. 
+
+```{r chunk_name_ch_8, fig.width=14, fig.height=8}
+N <- length(series_ts)
+B <- N %/% 4
+T <- N %/% 4
+L <- B %/% 2
+
+hmat <- hmatr(series_ts, B = B, T = T, L = L, neig = 6)
+plot(hmat, main = "Heterogeneity Matrix")
+
+
+fixed <- c(rep(NA, B), hmat[,1])
+one_after_another <- c(rep(NA, 2*B), hmat[cbind((B+1):(N-B), 1:(N-B-T))])
+one_after_another <- one_after_another[1:length(fixed)]
+#matplot(1:N, cbind(fixed, one_after_another), type="l")
+
+par(mfrow = c(2, 1))
+
+plot(1:N, fixed, type = "l", 
+     main = "Базовый отрезок фиксирован")
+plot(1:N, one_after_another, type = "l", 
+     main = "Тестовый после базового")
+
+
+# ssa_result_new <- ssa(series_ts, L = L)
+# plot(ssa_result_new, type = "series", groups = 1:40, main = "Восстановленные  векторы")
+# plot(ssa_result_new, type = "paired", idx = 1:40, plot.contrib = FALSE)
+# 
+# plot(series_ts, type = "l", main = "Реальный временной ряд", ylab = "Value", xlab = "Time")
+# 
+# r <- reconstruct(ssa_result_new,
+#                       groups = list(Trend = c(1, 4, 7:8, 11, 16)))
+# 
+# plot(r, add.residuals = TRUE, add.original = TRUE,
+#      plot.method = "xyplot",
+#      superpose = TRUE, auto.key = list(columns = 2))
+```
+По данным графикам разладку выявить не удалось. 
+
+Так как в верхнем правом углу часть матрицы разладки светлая, местами белая, можно предположить, что ранг после момента предпологаемой разладки, не превышает ранга до разладки.
+
+
+## MSSA
+
+**Сравнение по точности SSA и MSSA**
+
+```{r}
+set.seed(42)
+N <- 71          
+sigma <- 3      
+L <- 48      
+
+generate_example <- function(type) {
+  k <- 1:N
+  if (type == "A") {
+    #
+    h1 <- 25 * cos(2*pi*k/10)
+    h2 <- 10 * cos(2*pi*k/10 + pi/4)
+    rank <- 2
+  } else if (type == "B") {
+    #
+    h1 <- 25 * cos(2*pi*k/10)
+    h2 <- 25 * cos(2*pi*k/10 + pi/2)
+    rank <- 2
+  } else if (type == "C") {
+    #
+    h1 <- 25 * cos(2*pi*k/10)
+    h2 <- 10 * cos(2*pi*k/14 + pi/4)
+    rank <- 4
+  }
+  list(h1 = h1, h2 = h2, rank = rank)
+}
+
+compare_methods <- function(data, L, sigma, n_repl) {
+  h1 <- data$h1
+  h2 <- data$h2
+  rank <- data$rank
+  
+  map_dfr(1:n_repl, ~{
+    x1 <- h1 + rnorm(N, sd = sigma)
+    x2 <- h2 + rnorm(N, sd = sigma)
+    
+    # 1D-SSA 
+    ssa1 <- ssa(x1, L = N %/% 2)
+    recon1 <- reconstruct(ssa1, groups = list(1:2))$F1
+    mse_ssa <- mean((recon1 - h1)^2)
+    
+    # MSSA 
+    mssa <- ssa(cbind(x1, x2), L = L, kind = "mssa")
+    recon_mssa <- reconstruct(mssa, groups = list(1:rank))$F1[, 1]
+    mse_mssa <- mean((recon_mssa - h1)^2)
+    
+    tibble(mse_ssa = mse_ssa, mse_mssa = mse_mssa)
+  })
+}
+
+results <- list(
+  A = generate_example("A"),
+  B = generate_example("B"),
+  C = generate_example("C")
+) %>% 
+  map(~compare_methods(.x, L, sigma, n_repl = 100))
+
+results_long <- map_dfr(names(results), function(example_name) {
+  example_results <- results[[example_name]]
+  
+  bind_rows(
+    tibble(
+      example = example_name,
+      method = "SSA",
+      mse = example_results$mse_ssa
+    ),
+    tibble(
+      example = example_name,
+      method = "MSSA",
+      mse = example_results$mse_mssa
+    )
+  )
+})
+
+ggplot(results_long, aes(x = example, y = mse, fill = method)) +
+  geom_boxplot(position = position_dodge(width = 0.8)) +
+  scale_fill_manual(values = c("SSA" = "tomato", "MSSA" = "steelblue")) +
+  labs(y = "MSE", title = "Сравнение ошибок SSA и MSSA", fill = "Метод") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+**Зависимость от уровня шума во втором ряде**
+
+```{r}
+n_repl <- 100  
+sigma1 <- 1   
+sigma_levels <- seq(0.1, 5, by = 0.5) 
+L <- 48   
+
+k <- 1:N
+h1 <- 25 * cos(2*pi*k/10)        
+h2 <- 10 * cos(2*pi*k/10 + pi/4)  
+
+evaluate_support <- function(sigma2) {
+  map_dfr(1:n_repl, ~{
+    x1 <- h1 + rnorm(N, sd = sigma1)
+    x2 <- h2 + rnorm(N, sd = sigma2)
+    
+    # 1D-SSA 
+    ssa1 <- ssa(x1, L = N %/% 2)
+    recon1 <- reconstruct(ssa1, groups = list(1:2))$F1
+    mse_ssa <- mean((recon1 - h1)^2)
+    
+    # MSSA 
+    mssa <- ssa(cbind(x1, x2), L = L, kind = "mssa")
+    recon_mssa <- reconstruct(mssa, groups = list(1:2))$F1[,1]
+    mse_mssa <- mean((recon_mssa - h1)^2)
+    
+    is_supportive <- mse_mssa < mse_ssa
+    
+    tibble(mse_ssa = mse_ssa, mse_mssa = mse_mssa, is_supportive = is_supportive)
+  }) %>% 
+    summarise(
+      support_ratio = mean(is_supportive),
+      mean_mse_ssa = mean(mse_ssa),
+      mean_mse_mssa = mean(mse_mssa)
+    )
+}
+
+results <- map_dfr(sigma_levels, ~{
+  res <- evaluate_support(.x)
+  tibble(sigma2 = .x, 
+         support_ratio = res$support_ratio,
+         mse_ssa = res$mean_mse_ssa,
+         mse_mssa = res$mean_mse_mssa)
+})
+```
+
+```{r}
+ggplot(results, aes(x = sigma2)) +
+  geom_line(aes(y = mse_mssa, color = "MSE MSSA"), linetype = "dashed") +
+  geom_line(aes(y = mse_ssa, color = "MSE SSA"), linetype = "dashed") +
+  labs(x = "Уровень шума во втором ряде (σ)", y = "MSE", 
+       title = "Зависимость поддерживающего эффекта от уровня шума",
+       color = "Метрика") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## 2D-SSA
+
+```{r}
+img <- readJPEG("cat_1.jpg")
+img <- img[,,1]
+
+ssa_img <- ssa(img, L = c(200, 200), neig = 200, kind = "2d-ssa")
+
+plot(ssa_img, type = "vectors", idx = 1:100,
+     cuts = 255, layout = c(10, 2),
+     plot.contrib = FALSE)
+plot(wcor(ssa_img, groups = 1:50),
+     scales = list(at = c(10, 20, 30, 40, 50)))
+```
+
+```{r}
+r_img <- reconstruct(ssa_img,
+                groups = list(Noise = c(49:50, 55:57, 65:68, 77:80, 84:85, 90, 91, 94, 95)))
+plot(r_img, cuts = 255, layout = c(3, 1))
+```
+
+
+
+
+```{r}
+r_noise <- reconstruct(ssa_img,
+                groups = list(Noise = c(1:48, 51:54, 58:64, 69:76, 81:83, 86:89, 92:93, 96:200)))
+
+plot(r_noise, cuts = 255, layout = c(3, 1))
+```
+
+**fossa**
+
+```{r}
+fss <- fossa(ssa_img, list(c(1:100)))
+
+plot(fss, type = "vectors", idx = 1:100,
+     cuts = 255, layout = c(10, 2),
+     plot.contrib = FALSE)
+plot(wcor(fss, groups = 1:50),
+     scales = list(at = c(10, 20, 30, 40, 50)))
+```
+
+```{r}
+r_noise <- reconstruct(fss,
+                groups = list(Noise = c(1:24)))
+
+plot(r_noise, cuts = 255, layout = c(3, 1))
+```
+
+
+
+
+
+
+
