@@ -1,0 +1,70 @@
+﻿"Titre du cube";"Numéro d'identification du produit";"Numéro d'identification de CANSIM";URL;"Notes sur le cube";"État de l'archivage";Fréquence;"Début de la période de référence";"Fin de la période de référence";"Nombre total de dimensions"
+"Ventes de véhicules automobiles neufs";"20100001";"079-0003";"https://www150.statcan.gc.ca/t1/tbl1/fr/tv.action?pid=2010000101";1;"ACTIF - un cube qui est disponible au public et qui est toujours mise a jour";"Mensuelle";"1946-01-01";"2024-12-01";"5";
+
+"Numéro d'identification de la dimension";"Nom de la dimension";"Notes sur la dimension";"Définitions de la dimension"
+"1";"Géographie";;""
+"2";"Genre de véhicule";;""
+"3";"Origine de fabrication";;""
+"4";"Ventes";;""
+"5";"Désaisonnalisation";5;""
+
+"Numéro d'identification de la dimension";"Nom du membre";"Code sur la classification";"Numéro d'identification du membre";"Numéro d'identification du membre parent";Terminé;"Notes sur le membre";"Définitions du membre"
+"1";"Terre-Neuve-et-Labrador";"[10]";"2";"1";"";;
+"1";"Île-du-Prince-Édouard";"[11]";"3";"1";"";;
+"1";"Nouvelle-Écosse";"[12]";"4";"1";"";;
+"1";"Nouveau-Brunswick";"[13]";"5";"1";"";;
+"1";"Québec";"[24]";"6";"1";"";;
+"1";"Ontario";"[35]";"7";"1";"";;
+"1";"Manitoba";"[46]";"8";"1";"";;
+"1";"Saskatchewan";"[47]";"9";"1";"";;
+"1";"Alberta";"[48]";"10";"1";"";;
+"1";"Colombie-Britannique et les Territoires";"";"11";"1";"";2;
+"1";"Canada";"[11124]";"1";"";"";;
+"2";"Voitures particulières";"";"2";"1";"";;
+"2";"Camions";"";"3";"1";"";3;
+"2";"Total, véhicules automobiles neufs";"";"1";"";"";;
+"3";"Amérique du Nord";"";"2";"1";"";;
+"3";"Total, outre-mer";"";"3";"1";"";4;
+"3";"Japon";"";"4";"3";"";;
+"3";"Autres pays";"";"5";"3";"";;
+"3";"Total, pays de fabrication";"";"1";"";"";;
+"4";"Nombre d'unités";"";"1";"";"";;
+"4";"Dollars";"";"2";"";"";;
+"5";"Non désaisonnalisés";"";"1";"";"";;
+"5";"Désaisonnalisés";"";"2";"";"t";;
+
+Légende Symbole
+Description;Symbole
+"indisponible pour une période de référence précise";"..";
+"inférieur à la limite de détection";"<LDD";
+"valeur arrondie à 0 (zéro) là où il y a une distinction importante entre le zéro absolu et la valeur arrondie";"0s";
+"qualité des données : excellente";"A";
+"qualité des données : très bonne";"B";
+"qualité des données : bonne";"C";
+"qualité des données : acceptable";"D";
+"à utiliser avec prudence";"E";
+"trop peu fiable pour être publié";"F";
+"n'ayant pas lieu de figurer";"...";
+"provisoire";"p";
+"révisé";"r";
+"confidentiel en vertu des dispositions de la Loi sur la statistique";"x";
+"terminé";"t";
+
+"Code d'enquête";"Nom de l'enquête"
+"2402";"Enquête mensuelle sur les ventes de véhicules automobiles neufs"
+
+"Code du sujet";"Nom du sujet"
+"20";"Commerce de détail et de gros"
+
+"Numéro d'identification de la note";Note
+1;"Avant 1953, les données concernant les véhicules automobiles construits au Canada et aux États-Unis et les véhicules construits outre-mer n'étaient pas séparées."
+2;"Inclut le Yukon, les Territoires du Nord-Ouest et le Nunavut."
+3;"Les camions comprennent les mini-fourgonnettes, les véhicules utilitaires sport, les camions légers et lourds, les fourgonnettes et les autobus."
+4;"Inclut le Japon et autres pays."
+5;"Les données désaisonnalisées pour l'Enquête sur les ventes de véhicules automobiles neufs sont disponibles pour la période de janvier 1991 à février 2012."
+
+"Numéro d'identification de la correction";"Date de la correction";"Note sur la correction"
+"3631";"2023-04-24";"Le 24 avril 2023, les données de l’Enquête mensuelle sur les ventes de véhicules automobiles neufs ont été corrigées pour la période de référence d’octobre 2021.";
+"3423";"2022-03-18";"Le 18 mars 2022, les données de l’Enquête mensuelle sur les ventes de véhicules automobiles neufs ont été corrigées pour la période de référence de décembre 2020. ";
+"2334";"2021-05-26";"Le 26 mai 2021, les données de l’Enquête mensuelle sur les ventes de véhicules automobiles neufs ont été corrigées pour la période de référence de janvier 2018 à décembre 2020. ";
+
